@@ -10,7 +10,7 @@ Provider order:
 
 from typing import AsyncGenerator
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import google.generativeai as genai
 import httpx
@@ -42,7 +42,7 @@ def _provider_order() -> list[str]:
 
 def _is_disabled(provider: str) -> bool:
     until = _provider_disabled_until.get(provider)
-    return bool(until and until > datetime.utcnow())
+    return bool(until and until > datetime.now(timezone.utc))
 
 
 def _mark_failure(provider: str, exc: Exception) -> None:
@@ -51,10 +51,10 @@ def _mark_failure(provider: str, exc: Exception) -> None:
 
     severe_markers = ["quota", "insufficient", "rate", "429", "401", "unauthorized", "forbidden"]
     if any(m in msg for m in severe_markers):
-        _provider_disabled_until[provider] = datetime.utcnow() + timedelta(seconds=cooldown)
+        _provider_disabled_until[provider] = datetime.now(timezone.utc) + timedelta(seconds=cooldown)
         return
 
-    _provider_disabled_until[provider] = datetime.utcnow() + timedelta(seconds=min(60, cooldown))
+    _provider_disabled_until[provider] = datetime.now(timezone.utc) + timedelta(seconds=min(60, cooldown))
 
 
 def _get_groq_client() -> AsyncGroq:
@@ -175,23 +175,44 @@ async def _groq_stream(messages: list) -> AsyncGenerator[str, None]:
             yield token
 
 
+# Gemini model candidates for chat completion (shared pattern with vision)
+_GEMINI_CHAT_MODELS = [
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+    "gemini-1.5-flash",
+    "gemini-1.5-flash-latest",
+]
+
+
 async def _gemini_complete(messages: list) -> str:
     import asyncio
     _ensure_gemini_configured()
-    model = genai.GenerativeModel("gemini-1.5-flash")
     conversation = "\n".join(
         [f"{m['role'].upper()}: {m['content']}" for m in messages if m.get("role") != "system"]
     )
-    try:
-        response = await asyncio.wait_for(
-            asyncio.get_event_loop().run_in_executor(
-                None, lambda: model.generate_content(conversation)
-            ),
-            timeout=30,
-        )
-    except asyncio.TimeoutError:
-        raise RuntimeError("Gemini response timed out after 30s")
-    return response.text or ""
+
+    last_error = None
+    for model_name in _GEMINI_CHAT_MODELS:
+        try:
+            model = genai.GenerativeModel(model_name)
+            response = await asyncio.wait_for(
+                asyncio.get_event_loop().run_in_executor(
+                    None, lambda m=model: m.generate_content(conversation)
+                ),
+                timeout=30,
+            )
+            if response and response.text:
+                return response.text
+        except asyncio.TimeoutError:
+            last_error = RuntimeError(f"Gemini {model_name} timed out after 30s")
+            log.warning(f"Gemini model {model_name} timed out")
+        except Exception as exc:
+            last_error = exc
+            log.warning(f"Gemini model {model_name} failed: {exc}")
+
+    if last_error:
+        raise last_error
+    raise RuntimeError("All Gemini chat models failed")
 
 
 async def _huggingface_complete(messages: list) -> str:

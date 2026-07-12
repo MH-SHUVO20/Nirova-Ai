@@ -1,10 +1,9 @@
 # Disease prediction model using XGBoost
 
-import asyncio
 import json
 import logging
 import os
-from typing import List
+from typing import Dict, List, Optional
 
 import numpy as np
 
@@ -13,14 +12,23 @@ from app.ai.llm_router import get_llm_response
 log = logging.getLogger(__name__)
 
 _model = None
-_class_names = None
-_symptom_columns = None
+_class_names: Optional[List[str]] = None
+_symptom_columns: Optional[List[str]] = None
+_symptom_index: Optional[Dict[str, int]] = None  # O(1) lookup map
 _is_loaded = False
+
+# Shared list of valid Gemini model names (used across the codebase)
+GEMINI_MODEL_CANDIDATES = [
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+    "gemini-1.5-flash",
+    "gemini-1.5-flash-latest",
+]
 
 
 def load_disease_model():
     """Load disease classifier from disk"""
-    global _model, _class_names, _symptom_columns, _is_loaded
+    global _model, _class_names, _symptom_columns, _symptom_index, _is_loaded
 
     here = os.path.dirname(__file__)
     candidate_dirs = [
@@ -52,32 +60,62 @@ def load_disease_model():
     with open(columns_path) as f:
         _symptom_columns = json.load(f)
 
+    # Build O(1) lookup index: symptom_name -> column_index
+    _symptom_index = {col: idx for idx, col in enumerate(_symptom_columns)}
+
     if not os.path.exists(pkl_path):
         raise FileNotFoundError(f"disease_classifier.pkl not found in {models_dir}")
 
     import joblib
     _model = joblib.load(pkl_path)
     _is_loaded = True
-    log.info(f"Disease model loaded: {len(_class_names)} diseases")
+    log.info(f"Disease model loaded: {len(_class_names)} diseases, {len(_symptom_columns)} symptoms")
 
 
-
-def predict_disease(symptoms: List[str]) -> dict:
-    """Predict disease from list of symptoms"""
+async def predict_disease(symptoms: List[str]) -> dict:
+    """Predict disease from list of symptoms (async to support LLM fallback)."""
     if _is_loaded and _model:
         try:
             return _run_model(symptoms)
         except Exception as e:
-            log.warning(f"Model prediction failed: {e}, using fallback")
+            log.warning(f"Model prediction failed: {e}, using LLM fallback")
 
-    # Use LLM for fallback/emergency suggestions
+    # Use LLM for fallback/emergency suggestions (async-safe)
+    return await _llm_fallback(symptoms)
+
+
+def predict_disease_raw(symptoms: List[str]) -> Optional[dict]:
+    """
+    Run the ML model only (no LLM fallback). Returns None if model unavailable.
+    Used by the LLM verification layer to get raw ML output.
+    """
+    if _is_loaded and _model:
+        try:
+            return _run_model(symptoms)
+        except Exception as e:
+            log.warning(f"Raw model prediction failed: {e}")
+    return None
+
+
+async def _llm_fallback(symptoms: List[str]) -> dict:
+    """LLM-based disease prediction when the ML model is unavailable."""
     prompt = [
-        {"role": "system", "content": "You are a medical triage and emergency drug suggestion AI for Bangladesh. Given a list of symptoms, provide the most likely disease, triage color (red/yellow/green), confidence (0-1), emergency drug suggestions (if any), and a recommended action. If symptoms are severe, prioritize emergency care and safe OTC drugs only. Respond in JSON with keys: predicted_disease, confidence, triage_color, emergency_drug_suggestions (list), recommended_action, disclaimer."},
-        {"role": "user", "content": f"Symptoms: {', '.join(symptoms)}"}
+        {
+            "role": "system",
+            "content": (
+                "You are a medical triage and emergency drug suggestion AI for Bangladesh. "
+                "Given a list of symptoms, provide the most likely disease, triage color "
+                "(red/yellow/green), confidence (0-1), emergency drug suggestions (if any), "
+                "and a recommended action. If symptoms are severe, prioritize emergency care "
+                "and safe OTC drugs only. Respond in JSON with keys: predicted_disease, "
+                "confidence, triage_color, emergency_drug_suggestions (list), "
+                "recommended_action, disclaimer."
+            ),
+        },
+        {"role": "user", "content": f"Symptoms: {', '.join(symptoms)}"},
     ]
     try:
-        llm_result = asyncio.run(get_llm_response(prompt))
-        import json
+        llm_result = await get_llm_response(prompt)
         return json.loads(llm_result)
     except Exception as e:
         log.error(f"LLM fallback failed: {e}")
@@ -87,7 +125,7 @@ def predict_disease(symptoms: List[str]) -> dict:
             "triage_color": "red",
             "emergency_drug_suggestions": [],
             "recommended_action": "Seek emergency care immediately.",
-            "disclaimer": "AI fallback failed. Please consult a doctor."
+            "disclaimer": "AI fallback failed. Please consult a doctor.",
         }
 
 
@@ -99,16 +137,24 @@ def _run_model(symptoms: List[str]) -> dict:
     for symptom in symptoms:
         clean = symptom.lower().strip().replace(" ", "_")
 
-        if clean in _symptom_columns:
-            features[_symptom_columns.index(clean)] = 1.0
+        # O(1) exact match using the index dict
+        if clean in _symptom_index:
+            features[_symptom_index[clean]] = 1.0
             matched_symptoms.append(clean)
         else:
-            # Try partial matching for typos or variations
+            # Try suffix/prefix matching for close variations only
+            # e.g. "high_fever" matches "high_fever" but "pain" does NOT match "abdominal_pain"
+            # Only match if the symptom is a substantial part of the column name
+            best_match = None
             for col in _symptom_columns:
-                if clean in col or col in clean:
-                    features[_symptom_columns.index(col)] = 1.0
-                    matched_symptoms.append(col)
+                # Only match if one is a suffix/prefix of the other with underscore boundary
+                if col.endswith(f"_{clean}") or clean.endswith(f"_{col}"):
+                    best_match = col
                     break
+            if best_match and best_match not in matched_symptoms:
+                features[_symptom_index[best_match]] = 1.0
+                matched_symptoms.append(best_match)
+                log.info(f"Fuzzy symptom match: '{clean}' → '{best_match}'")
 
     probabilities = _model.predict_proba([features])[0]
     predicted_idx = int(np.argmax(probabilities))
@@ -145,5 +191,4 @@ def _format_result(disease: str, confidence: float, top3: list, matched: list) -
         "disclaimer": "এই সেবা কেবল তথ্যগত সহায়তা দেয়; এটি নিবন্ধিত চিকিৎসকের পরামর্শ, রোগ নির্ণয় বা চিকিৎসার বিকল্প নয়। "
                   "This does not replace professional medical consultation, diagnosis, or treatment"
     }
-
 

@@ -230,14 +230,10 @@ async def analyze_lab_report(
         genai.configure(api_key=settings.GEMINI_API_KEY)
         # Use a supported vision-capable model from the available list
         model_candidates = [
-              "models/gemini-2.5-flash-image",      # Vision-capable model
-              "models/gemini-2.5-flash",            # Fallback if above fails
-              "models/gemini-2.0-flash",            # Additional fallback, lighter model
-              "models/gemini-3-flash-preview",      # Gemini 3 Flash (if quota available)
-              "models/gemini-flash-latest",         # Latest flash model
-              "models/gemini-2.5-flash-lite",       # Lite version
-              "models/gemini-2.0-flash-lite-001",   # Older lite version
-              "models/gemini-3.1-flash-lite-preview" # 3.1 flash lite preview
+              "models/gemini-2.0-flash",
+              "models/gemini-2.0-flash-lite",
+              "models/gemini-1.5-flash",
+              "models/gemini-1.5-flash-latest",
         ]
 
         mime_type, file_b64 = _prepare_gemini_input(file_bytes, file.content_type)
@@ -400,14 +396,10 @@ async def analyze_prescription(
 
         genai.configure(api_key=settings.GEMINI_API_KEY)
         model_candidates = [
-            "models/gemini-2.5-flash-image",
-            "models/gemini-2.5-flash",
             "models/gemini-2.0-flash",
-            "models/gemini-3-flash-preview",
-            "models/gemini-flash-latest",
-            "models/gemini-2.5-flash-lite",
-            "models/gemini-2.0-flash-lite-001",
-            "models/gemini-3.1-flash-lite-preview"
+            "models/gemini-2.0-flash-lite",
+            "models/gemini-1.5-flash",
+            "models/gemini-1.5-flash-latest",
         ]
 
         mime_type, file_b64 = _prepare_gemini_input(file_bytes, file.content_type)

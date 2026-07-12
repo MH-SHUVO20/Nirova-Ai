@@ -113,7 +113,7 @@ async def cache_delete(key: str):
         await _redis.delete(key)
     except Exception as e:
         import logging
-        logging.getLogger(__name__).warning(f"Redis cache_get failed for key {key}: {e}")
+        logging.getLogger(__name__).warning(f"Redis cache_delete failed for key {key}: {e}")
 
 
 async def is_rate_limited(key: str, max_requests: int, window_seconds: int) -> bool:
@@ -132,7 +132,7 @@ async def is_rate_limited(key: str, max_requests: int, window_seconds: int) -> b
             return count > max_requests
         except Exception as e:
             import logging
-            logging.getLogger(__name__).warning(f"Redis cache_delete failed for key {key}: {e}")
+            logging.getLogger(__name__).warning(f"Redis is_rate_limited failed for key {key}: {e}")
 
     now = time.time()
     entry = _local_rate_limits.get(key)

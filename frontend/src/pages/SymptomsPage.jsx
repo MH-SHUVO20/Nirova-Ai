@@ -116,6 +116,8 @@ export default function SymptomsPage() {
   const emergencyDrugs = result?.prediction?.emergency_drug_suggestions || []
   const isEmergency = triage === 'red'
 
+  const verification = result?.llm_verification
+
   return (
     <div className="animate-fade-in w-full">
       {/* Urgent emergency banner */}
@@ -332,6 +334,57 @@ export default function SymptomsPage() {
                     </div>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {/* LLM Verification */}
+            {verification && (
+              <div className={`mt-4 p-4 rounded-xl border ${
+                verification.agreement === 'agree'
+                  ? 'border-green-500/30 bg-green-500/5'
+                  : verification.agreement === 'disagree'
+                    ? 'border-red-500/30 bg-red-500/5'
+                    : 'border-amber-500/30 bg-amber-500/5'
+              }`}>
+                <div className="flex items-center gap-2 mb-2">
+                  <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold ${
+                    verification.agreement === 'agree'
+                      ? 'bg-green-500/20 text-green-300'
+                      : verification.agreement === 'disagree'
+                        ? 'bg-red-500/20 text-red-300'
+                        : 'bg-amber-500/20 text-amber-300'
+                  }`}>
+                    {verification.agreement === 'agree' ? '✓ AI Verified' :
+                     verification.agreement === 'disagree' ? '⚠ Needs Doctor Review' :
+                     '◐ Partially Verified'}
+                  </span>
+                  {verification.verified === false && (
+                    <span className="text-xs text-slate-500">(verification unavailable)</span>
+                  )}
+                </div>
+                <p className="text-slate-200 text-sm leading-relaxed mb-2">
+                  {verification.justification}
+                </p>
+                {verification.safety_flags?.length > 0 && (
+                  <div className="mt-2">
+                    <p className="text-amber-400 text-xs font-semibold mb-1">⚠ Safety Notes:</p>
+                    <ul className="text-slate-300 text-xs space-y-0.5 ml-3">
+                      {verification.safety_flags.map((flag, i) => (
+                        <li key={i}>• {flag}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {verification.additional_diseases_to_consider?.length > 0 && (
+                  <div className="mt-2">
+                    <p className="text-slate-400 text-xs">Also consider: {verification.additional_diseases_to_consider.join(', ')}</p>
+                  </div>
+                )}
+                {verification.emergency_warning && (
+                  <div className="mt-2 p-2 rounded-lg bg-red-500/10 border border-red-500/30">
+                    <p className="text-red-300 text-xs font-bold">🚨 Emergency: Seek immediate medical attention</p>
+                  </div>
+                )}
               </div>
             )}
 

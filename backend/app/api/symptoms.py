@@ -17,6 +17,7 @@ from app.core.auth import get_current_user
 from app.core.redis_client import cache_get, cache_set
 from app.ai.ml.disease_model import predict_disease
 from app.ai.ml.dengue_model import predict_dengue
+from app.ai.llm_verifier import verify_disease_prediction, verify_dengue_prediction
 from app.core.rate_limit import limiter
 from app.tasks.health_timeline import get_user_health_timeline
 from datetime import datetime, timezone
@@ -32,7 +33,6 @@ SYMPTOM_ALIASES = {
     "diarrhea": "diarrhoea",
     "shortness_of_breath": "breathlessness",
     "rash": "skin_rash",
-    "fever": "high_fever",
 }
 
 
@@ -233,7 +233,7 @@ async def log_symptoms(
 
     # Run ML prediction immediately, then apply user's disease exclusions.
     excluded_diseases = await _get_excluded_diseases(user_id)
-    prediction = _apply_disease_exclusions(predict_disease(data.symptoms), excluded_diseases)
+    prediction = _apply_disease_exclusions(await predict_disease(data.symptoms), excluded_diseases)
 
     # Save to MongoDB
     log_entry = {
@@ -283,11 +283,18 @@ async def log_symptoms(
         extra={"severity": data.severity, "district": log_entry["district"]},
     )
 
+    # LLM verification — cross-validate the ML prediction
+    llm_verification = await verify_disease_prediction(
+        symptoms=data.symptoms,
+        ml_prediction=prediction,
+    )
+
     return {
         "success": True,
         "log_id": log_id,
         "message": "Symptoms logged successfully",
         "prediction": prediction,
+        "llm_verification": llm_verification,
         "high_risk_alert": prediction.get("confidence", 0) >= 0.7,
         "context_saved": context_saved,
         "context_record_id": context_record_id,
@@ -340,7 +347,7 @@ async def predict(
         }
 
     # Always run general disease classifier
-    disease_result = _apply_disease_exclusions(predict_disease(normalized_symptoms), excluded_diseases)
+    disease_result = _apply_disease_exclusions(await predict_disease(normalized_symptoms), excluded_diseases)
 
     # Run dengue-specific model if lab values were provided
     dengue_result = None
@@ -351,12 +358,15 @@ async def predict(
     ])
 
     if has_lab_values:
+        # Use actual user demographics where available instead of hardcoded values
+        user_gender = current_user.get("gender")  # 0=female, 1=male
+        user_age = data.age or current_user.get("age") or 25
         dengue_inputs = {
             "NS1": data.ns1_result or 0,
             "IgG": data.igg_result or 0,
             "IgM": data.igm_result or 0,
-            "Age": data.age or 25,
-            "Gender": 1,
+            "Age": user_age,
+            "Gender": user_gender if user_gender is not None else 1,
             "Area": 0,
             "AreaType": 0,
             "HouseType": 0,
@@ -380,11 +390,28 @@ async def predict(
         extra={"age": data.age, "district": data.district, "has_lab_values": has_lab_values},
     )
 
+    # LLM verification — cross-validate the ML predictions
+    disease_verification = await verify_disease_prediction(
+        symptoms=normalized_symptoms,
+        ml_prediction=disease_result,
+    )
+    dengue_verification = None
+    if dengue_result:
+        dengue_verification = await verify_dengue_prediction(
+            symptoms=normalized_symptoms,
+            lab_values={"NS1": data.ns1_result, "IgG": data.igg_result, "IgM": data.igm_result},
+            ml_prediction=dengue_result,
+        )
+
     # Cache for 1 hour
     await cache_set(cache_key, response, ttl_seconds=3600)
 
     return {
         "prediction": response,
+        "llm_verification": {
+            "disease": disease_verification,
+            "dengue": dengue_verification,
+        },
         "from_cache": False,
         "context_saved": context_saved,
         "context_record_id": context_record_id,
@@ -488,7 +515,7 @@ async def predict_dengue_only(
         "IgG": data.igg_result or 0,
         "IgM": data.igm_result or 0,
         "Age": data.age or current_user.get("age") or 25,
-        "Gender": 1,
+        "Gender": current_user.get("gender") if current_user.get("gender") is not None else 1,
         "Area": 0,
         "AreaType": 0,
         "HouseType": 0,
@@ -513,9 +540,17 @@ async def predict_dengue_only(
         dengue_prediction=dengue_result,
         extra={"lab_inputs_used": response["lab_inputs_used"], "age": data.age, "district": data.district},
     )
+    # LLM verification — cross-validate the dengue prediction
+    dengue_verification = await verify_dengue_prediction(
+        symptoms=data.symptoms,
+        lab_values={"NS1": data.ns1_result, "IgG": data.igg_result, "IgM": data.igm_result},
+        ml_prediction=dengue_result,
+    )
+
     await cache_set(cache_key, response, ttl_seconds=3600)
     return {
         "prediction": response,
+        "llm_verification": dengue_verification,
         "from_cache": False,
         "context_saved": context_saved,
         "context_record_id": context_record_id,
@@ -542,7 +577,7 @@ async def get_history(
         # Fetch paginated records
         cursor = symptom_logs().find(
             {"user_id": current_user["_id"]}
-        ).sort("created_at", -1).skip(skip).limit(limit)
+        ).sort("date", -1).skip(skip).limit(limit)
 
         history = []
         async for entry in cursor:

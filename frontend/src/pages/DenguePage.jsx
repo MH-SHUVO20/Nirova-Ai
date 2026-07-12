@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { FiAlertTriangle, FiDroplet, FiLoader, FiMapPin, FiTarget } from 'react-icons/fi'
+import { FiAlertTriangle, FiDroplet, FiLoader, FiMapPin, FiTarget, FiRefreshCw } from 'react-icons/fi'
 import toast from 'react-hot-toast'
 import { useAuth } from '../context/AuthContext'
 import { symptomsAPI } from '../utils/api'
@@ -40,6 +40,7 @@ export default function DenguePage() {
   const [selectedSymptoms, setSelectedSymptoms] = useState([])
   const [loading, setLoading] = useState(false)
   const [result, setResult] = useState(null)
+  const [verification, setVerification] = useState(null)
 
   const hasAnyValue = ns1 !== '' || igg !== '' || igm !== ''
   const parseOrNull = (value) => (value === '' ? null : parseInt(value, 10))
@@ -83,6 +84,7 @@ export default function DenguePage() {
       }
       
       setResult(mappedResult)
+      setVerification(res.data?.llm_verification || null)
       const p = mappedResult
       const summary = [
         p.predicted_class ? `dengue=${p.predicted_class}` : '',
@@ -108,7 +110,7 @@ export default function DenguePage() {
           <FiTarget className="text-primary-400" />
           Dengue Detector
         </h1>
-        <p className="text-slate-400">Dedicated dengue risk estimation from NS1/IgG/IgM with symptom-aware triage tips.</p>
+        <p className="text-slate-400">Dedicated dengue risk estimation from NS1/IgG/IgM lab results, verified by AI.</p>
       </div>
 
       <div className="grid xl:grid-cols-12 gap-6">
@@ -146,8 +148,8 @@ export default function DenguePage() {
           </div>
 
           <div className="card">
-            <h3 className="text-sm font-semibold text-slate-300 mb-2">Optional Symptom Signals</h3>
-            <p className="text-xs text-slate-500 mb-4">Add current symptoms to enrich dengue context and AI history.</p>
+            <h3 className="text-sm font-semibold text-slate-300 mb-2">Optional Context Symptoms</h3>
+            <p className="text-xs text-slate-500 mb-4">These symptoms are for context and AI history only — the dengue model uses lab values above for prediction.</p>
             <div className="flex flex-wrap gap-2">
               {DENGUE_SYMPTOMS.map((symptom) => {
                 const active = selectedSymptoms.includes(symptom)
@@ -233,6 +235,59 @@ export default function DenguePage() {
                   <FiMapPin size={12} /> Seek urgent in-person care if any warning sign appears.
                 </div>
               </div>
+              {/* LLM Verification */}
+              {verification && (
+                <div className={`card border ${
+                  verification.agreement === 'agree'
+                    ? 'border-green-500/30 bg-green-500/5'
+                    : verification.agreement === 'disagree'
+                      ? 'border-red-500/30 bg-red-500/5'
+                      : 'border-amber-500/30 bg-amber-500/5'
+                }`}>
+                  <div className="flex items-center gap-2 mb-2">
+                    <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold ${
+                      verification.agreement === 'agree'
+                        ? 'bg-green-500/20 text-green-300'
+                        : verification.agreement === 'disagree'
+                          ? 'bg-red-500/20 text-red-300'
+                          : 'bg-amber-500/20 text-amber-300'
+                    }`}>
+                      {verification.agreement === 'agree' ? '✓ AI Verified' :
+                       verification.agreement === 'disagree' ? '⚠ Needs Doctor Review' :
+                       '◐ Partially Verified'}
+                    </span>
+                    {verification.verified === false && (
+                      <span className="text-xs text-slate-500">(verification unavailable)</span>
+                    )}
+                  </div>
+                  <p className="text-slate-200 text-sm leading-relaxed mb-2">
+                    {verification.justification}
+                  </p>
+                  {verification.safety_flags?.length > 0 && (
+                    <div className="mt-2">
+                      <p className="text-amber-400 text-xs font-semibold mb-1">⚠ Safety Notes:</p>
+                      <ul className="text-slate-300 text-xs space-y-0.5 ml-3">
+                        {verification.safety_flags.map((flag, i) => (
+                          <li key={i}>• {flag}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {verification.emergency_warning && (
+                    <div className="mt-2 p-2 rounded-lg bg-red-500/10 border border-red-500/30">
+                      <p className="text-red-300 text-xs font-bold">🚨 Emergency: Seek immediate medical attention</p>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Clear Results */}
+              <button
+                onClick={() => { setResult(null); setVerification(null) }}
+                className="btn-outline w-full flex items-center justify-center gap-2 text-sm"
+              >
+                <FiRefreshCw size={14} /> Clear Results
+              </button>
             </>
           )}
         </div>

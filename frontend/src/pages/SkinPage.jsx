@@ -194,7 +194,9 @@ export default function SkinPage() {
                   </div>
                 )}
 
-                <p className="text-theme-muted text-xs mt-4 italic">`r`n                  Disclaimer: This analysis is informational and not a medical diagnosis.`r`n                </p>
+                <p className="text-theme-muted text-xs mt-4 italic">
+                  Disclaimer: This analysis is informational and not a medical diagnosis.
+                </p>
               </div>
             )}
 

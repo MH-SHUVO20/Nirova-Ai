@@ -14,6 +14,10 @@ Features needed:
 - Gender: 0=female, 1=male
 - Area, AreaType, HouseType, District: location info (0-indexed)
 
+NOTE: Symptoms are NOT model features — they are collected for context,
+LLM verification, and patient history only. The dengue classifier uses
+lab values and demographics exclusively.
+
 Files needed in backend/app/models/:
 - dengue_classifier.pkl
 - dengue_feature_columns.json
@@ -24,6 +28,7 @@ import json
 import os
 import logging
 from pathlib import Path
+from typing import Optional
 
 log = logging.getLogger(__name__)
 
@@ -79,11 +84,11 @@ def load_dengue_model():
 
 def predict_dengue(feature_values: dict) -> dict:
     """
-    Predict dengue from lab test results.
+    Predict dengue from lab test results and demographics.
 
     Args:
         feature_values: dict with keys matching dengue_feature_columns.json
-                       e.g. {"NS1": 1, "IgG": 0, "IgM": 0, "Age": 25, ...}
+                       e.g. {"NS1": 1, "IgG": 0, "IgM": 0, "Age": 25, "Gender": 1, ...}
 
     Returns:
         Prediction result with probability and recommended action
@@ -95,6 +100,19 @@ def predict_dengue(feature_values: dict) -> dict:
             log.warning(f"Dengue model failed: {e}, using rule-based fallback")
 
     return _rule_based(feature_values)
+
+
+def predict_dengue_raw(feature_values: dict) -> Optional[dict]:
+    """
+    Run the ML model only (no fallback). Returns None if model unavailable.
+    Used by the LLM verification layer to get raw ML output.
+    """
+    if _is_loaded and _model:
+        try:
+            return _run_model(feature_values)
+        except Exception as e:
+            log.warning(f"Raw dengue model prediction failed: {e}")
+    return None
 
 
 def _run_model(feature_values: dict) -> dict:

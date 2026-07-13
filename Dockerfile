@@ -1,6 +1,6 @@
 # ─────────────────────────────────────────────────────────────
 # NirovaAI — Monolith Dockerfile (Frontend + Backend)
-# For single-container deployments (Azure App Service, Railway, etc.)
+# For single-container deployments (Hostinger VPS, Azure, etc.)
 # ─────────────────────────────────────────────────────────────
 
 # ── Stage 1: Build React Frontend ─────────────────────────────

@@ -556,10 +556,12 @@ async def ask(
     # DEBUG: Log mode for debugging cache issues
     log.info(f"[Chat Ask] User: {str(current_user.get('_id', 'unknown'))[:8]}... | Mode: {safe_mode} | Q_len: {len(safe_question)}")
 
-    # Scope cache per user and latest analysis context so stale replies are avoided.
+    # Scope cache per user, session, language, and latest analysis context.
     cache_payload = {
         "v": CACHE_SCHEMA_VERSION,
         "user_id": str(current_user["_id"]),
+        "session_id": (data.session_id or "").strip(),
+        "language": safe_language,
         "message": safe_question.lower(),
         "agent_mode": safe_mode,
         "context_sig": context_sig,
@@ -583,6 +585,21 @@ async def ask(
             sources=cached.get("sources", [])
         )
 
+    # Load recent conversation history for multi-turn memory (ownership-checked)
+    recent_history = []
+    if data.session_id:
+        try:
+            sess = await chat_sessions().find_one(
+                {"_id": ObjectId(data.session_id), "user_id": current_user["_id"]},
+                {"messages": {"$slice": -6}},
+            )
+            if sess and isinstance(sess.get("messages"), list):
+                recent_history = sess["messages"]
+        except (InvalidId, TypeError):
+            recent_history = []
+        except Exception as exc:
+            log.warning(f"Could not load recent chat history: {exc}")
+
     async def _context_wrapper(question: str, mode: str):
         return await _get_medical_context(
             question,
@@ -602,7 +619,10 @@ async def ask(
     def _get_language_instruction_for_query(mode: str = None) -> str:
         """Return language instruction based on user preference and message content."""
         return _language_instruction(safe_question, safe_language)
-    
+
+    async def _llm_with_task(messages: list, task: str = "general") -> str:
+        return await get_llm_response(messages, task=task)
+
     deps = ChatGraphDeps(
         system_prompt=MEDICAL_SYSTEM_PROMPT,
         get_context=_context_wrapper,
@@ -610,19 +630,21 @@ async def ask(
         get_format_instruction=_get_format_instruction_for_query,
         get_language_instruction=_get_language_instruction_for_query,
         get_grounding_instruction=_grounding_instruction,
-        llm_respond=get_llm_response,
+        llm_respond=_llm_with_task,
         enforce_output_language=_enforce_output_language,
         ensure_structured_response=_ensure_structured_response,
         safe_context_text=_safe_context_text,
     )
 
-    # Orchestrate chat generation with LangGraph (or sequential fallback).
+    # Orchestrate chat generation with branching LangGraph (or sequential fallback).
     use_langgraph = (settings.CHAT_ORCHESTRATION_MODE or "langgraph").strip().lower() == "langgraph"
     graph_result = await run_langgraph_chat(
         {
             "question": safe_question,
             "mode": safe_mode,
+            "language": safe_language,
             "client_context": data.client_context or "",
+            "history": recent_history,
         },
         deps,
         enable_graph=use_langgraph,

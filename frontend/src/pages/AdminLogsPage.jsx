@@ -22,6 +22,8 @@ import {
   FiSlash,
   FiUserCheck,
   FiClock,
+  FiBookOpen,
+  FiUpload,
 } from 'react-icons/fi'
 import { useTheme } from '../context/ThemeContext'
 import { adminAPI, extractErrorMessage } from '../utils/api'
@@ -85,6 +87,15 @@ export default function AdminLogsPage() {
   // Audit logs
   const [auditLogs, setAuditLogs] = useState([])
 
+  // RAG Knowledge Base
+  const [kbTotal, setKbTotal] = useState(0)
+  const [kbSources, setKbSources] = useState([])
+  const [kbFile, setKbFile] = useState(null)
+  const [kbSource, setKbSource] = useState('')
+  const [kbCategory, setKbCategory] = useState('guideline')
+  const [kbText, setKbText] = useState('')
+  const [kbUploading, setKbUploading] = useState(false)
+
   useEffect(() => {
     adminAPI
       .me()
@@ -96,27 +107,41 @@ export default function AdminLogsPage() {
   const loadData = useCallback(async (silent = false) => {
     if (!silent) setLoading(true)
     try {
-      const [ovRes, usrRes, logRes, chatRes, audRes] = await Promise.all([
+      const [ovRes, usrRes, logRes, chatRes, audRes, kbRes] = await Promise.allSettled([
         adminAPI.overview(),
         adminAPI.users({ q: userSearch, status: userStatusFilter, limit: 100 }),
         adminAPI.llmLogs({ provider: providerFilter, status: statusFilter, limit: 120 }),
         adminAPI.chatLogs({ q: chatSearch, agentMode: agentFilter, limit: 60 }),
         adminAPI.auditLogs(60),
+        adminAPI.knowledge(),
       ])
-      setOverview(ovRes.data)
-      setUsersList(usrRes.data?.users || [])
-      setUsersTotal(usrRes.data?.total || 0)
-      setLlmLogs(logRes.data?.logs || [])
-      setLlmSource(logRes.data?.source || 'mongodb')
-      setChatLogs(chatRes.data?.chats || [])
-      setAuditLogs(audRes.data?.logs || [])
-    } catch (err) {
-      if (err.response?.status === 401 || err.response?.status === 403) {
+
+      const unauthorized = [ovRes, usrRes, logRes, chatRes].some(
+        (r) => r.status === 'rejected' && (r.reason?.response?.status === 401 || r.reason?.response?.status === 403)
+      )
+      if (unauthorized) {
         navigate('/admin/login', { replace: true })
         return
       }
-      if (!silent) {
-        toast.error(extractErrorMessage(err) || 'Could not load admin data')
+
+      if (ovRes.status === 'fulfilled') setOverview(ovRes.value.data)
+      if (usrRes.status === 'fulfilled') {
+        setUsersList(usrRes.value.data?.users || [])
+        setUsersTotal(usrRes.value.data?.total || 0)
+      }
+      if (logRes.status === 'fulfilled') {
+        setLlmLogs(logRes.value.data?.logs || [])
+        setLlmSource(logRes.value.data?.source || 'mongodb')
+      }
+      if (chatRes.status === 'fulfilled') {
+        setChatLogs(chatRes.value.data?.chats || [])
+      }
+      if (audRes.status === 'fulfilled') {
+        setAuditLogs(audRes.value.data?.logs || [])
+      }
+      if (kbRes.status === 'fulfilled') {
+        setKbTotal(kbRes.value.data?.total_chunks || 0)
+        setKbSources(kbRes.value.data?.sources || [])
       }
     } finally {
       if (!silent) setLoading(false)
@@ -209,6 +234,47 @@ export default function AdminLogsPage() {
       loadData(true)
     } catch (err) {
       toast.error(extractErrorMessage(err) || 'Could not clear logs')
+    }
+  }
+
+  const handleUploadKnowledge = async (e) => {
+    e.preventDefault()
+    if (!kbFile && !kbText.trim()) {
+      toast.error('Upload a PDF/TXT/MD file or paste guideline text')
+      return
+    }
+    setKbUploading(true)
+    try {
+      if (kbFile) {
+        const res = await adminAPI.uploadKnowledge(kbFile, kbSource, kbCategory)
+        toast.success(`Indexed ${res.data?.chunks_added || 0} chunks from ${res.data?.source}`)
+        setKbFile(null)
+      } else {
+        const res = await adminAPI.addKnowledgeText({
+          source: kbSource,
+          category: kbCategory,
+          content: kbText,
+        })
+        toast.success(`Added ${res.data?.chunks_added || 0} chunks to ${res.data?.source}`)
+        setKbText('')
+      }
+      setKbSource('')
+      loadData(true)
+    } catch (err) {
+      toast.error(extractErrorMessage(err) || 'Could not add knowledge guideline')
+    } finally {
+      setKbUploading(false)
+    }
+  }
+
+  const handleDeleteKnowledge = async (sourceName) => {
+    if (!window.confirm(`Delete all chunks from "${sourceName}"?`)) return
+    try {
+      const res = await adminAPI.deleteKnowledge(sourceName)
+      toast.success(res.data?.message || 'Source deleted')
+      loadData(true)
+    } catch (err) {
+      toast.error(extractErrorMessage(err) || 'Could not delete source')
     }
   }
 
@@ -411,6 +477,7 @@ export default function AdminLogsPage() {
               { id: 'users', label: `Users (${usersTotal})`, icon: FiUsers },
               { id: 'llm', label: `LLM Logs (${llmLogs.length})`, icon: FiActivity },
               { id: 'chats', label: `Chat Logs (${chatLogs.length})`, icon: FiMessageSquare },
+              { id: 'knowledge', label: `Knowledge (${kbTotal})`, icon: FiBookOpen },
               { id: 'audit', label: `System & Audit`, icon: FiServer },
             ].map(({ id, label, icon: Icon }) => (
               <button
@@ -704,6 +771,109 @@ export default function AdminLogsPage() {
                 </div>
               ))
             )}
+          </div>
+        ) : tab === 'knowledge' ? (
+          <div className="grid grid-cols-1 lg:grid-cols-5 gap-4">
+            <form onSubmit={handleUploadKnowledge} className="card p-5 lg:col-span-2 space-y-3">
+              <div className="flex items-center gap-2 text-sm font-semibold text-theme">
+                <FiUpload size={16} /> Add Medical Guideline (RAG)
+              </div>
+              <p className="text-xs text-theme-muted">
+                Upload free WHO / DGHS / IEDCR PDFs (max 15 MB, up to 800 chunks) or paste text. Only the top matching paragraphs are sent to the LLM — cutting token cost and improving accuracy.
+              </p>
+              <div>
+                <label className="block text-xs font-medium text-theme mb-1">Source title</label>
+                <input
+                  type="text"
+                  value={kbSource}
+                  onChange={(e) => setKbSource(e.target.value)}
+                  placeholder="e.g. DGHS Dengue Guideline 2025"
+                  className="input-field py-2 text-xs"
+                  required={!kbFile}
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-theme mb-1">Category</label>
+                <select
+                  value={kbCategory}
+                  onChange={(e) => setKbCategory(e.target.value)}
+                  className="input-field py-2 text-xs"
+                >
+                  <option value="guideline">guideline</option>
+                  <option value="dengue">dengue</option>
+                  <option value="infectious">infectious</option>
+                  <option value="chronic">chronic</option>
+                  <option value="maternal">maternal</option>
+                  <option value="nutrition">nutrition</option>
+                  <option value="emergency">emergency</option>
+                  <option value="medicines">medicines</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-theme mb-1">Upload PDF / TXT / MD</label>
+                <input
+                  type="file"
+                  accept=".pdf,.txt,.md"
+                  onChange={(e) => setKbFile(e.target.files?.[0] || null)}
+                  className="block w-full text-xs text-theme-muted file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border file:border-theme file:bg-theme-soft file:text-theme file:text-xs"
+                />
+              </div>
+              {!kbFile ? (
+                <div>
+                  <label className="block text-xs font-medium text-theme mb-1">Or paste guideline text</label>
+                  <textarea
+                    value={kbText}
+                    onChange={(e) => setKbText(e.target.value)}
+                    rows={4}
+                    placeholder="Paste WHO / DGHS / IEDCR guideline paragraphs here..."
+                    className="input-field py-2 text-xs resize-y"
+                  />
+                </div>
+              ) : null}
+              <button
+                type="submit"
+                disabled={kbUploading}
+                className="btn-primary w-full py-2 text-xs inline-flex items-center justify-center gap-2"
+              >
+                {kbUploading ? <><FiLoader className="animate-spin" size={14} /> Indexing...</> : <><FiUpload size={14} /> Index into Knowledge Base</>}
+              </button>
+            </form>
+
+            <div className="card p-5 lg:col-span-3 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 text-sm font-semibold text-theme">
+                  <FiBookOpen size={16} /> Indexed Sources ({kbSources.length})
+                </div>
+                <span className="text-xs text-theme-muted">{kbTotal} total chunks</span>
+              </div>
+              {kbSources.length === 0 ? (
+                <p className="text-xs text-theme-muted py-6 text-center">
+                  Knowledge base is empty. Upload a DGHS/WHO guideline PDF on the left to ground AI answers and reduce token usage.
+                </p>
+              ) : (
+                <div className="space-y-2 max-h-[420px] overflow-y-auto">
+                  {kbSources.map((src) => (
+                    <div key={`${src.source}-${src.category}`} className="rounded-xl border border-theme bg-theme-soft p-3 space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="font-semibold text-theme truncate">{src.source}</span>
+                          <span className="px-2 py-0.5 rounded-full border border-theme text-theme-muted font-mono">{src.category}</span>
+                          <span className="text-primary-500 font-medium whitespace-nowrap">{src.chunk_count} chunks</span>
+                        </div>
+                        <button
+                          onClick={() => handleDeleteKnowledge(src.source)}
+                          className="p-1.5 rounded-lg border border-theme text-red-500 hover:bg-red-500/10"
+                          title="Delete source"
+                        >
+                          <FiTrash2 size={12} />
+                        </button>
+                      </div>
+                      <p className="text-xs text-theme-muted line-clamp-2">{src.sample}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">

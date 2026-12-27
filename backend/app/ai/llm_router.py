@@ -280,11 +280,35 @@ You have access to Bangladesh medical guidelines and health information.
 Always be compassionate and helpful, but responsible about medical advice."""
 
 
-async def get_llm_response(messages: list) -> str:
-    """Get response using configured provider routing."""
+def _provider_order_for_task(task: str = "general") -> list[str]:
+    mode = (settings.LLM_ROUTING_MODE or "auto").strip().lower()
+    if mode == "local_only":
+        return ["huggingface"]
+    if mode == "local_first":
+        return ["huggingface", "groq", "gemini"]
+
+    t = (task or "general").strip().lower()
+    if t == "bangla":
+        return ["gemini", "groq", "huggingface"]
+    return _provider_order()
+
+
+def _groq_models_for_task(task: str = "general") -> list[str]:
+    if (task or "").strip().lower() in {"triage", "verify"}:
+        return ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"]
+    return _GROQ_CHAT_MODELS
+
+
+def _gemini_models_for_task(task: str = "general") -> list[str]:
+    if (task or "").strip().lower() in {"triage", "verify"}:
+        return ["gemini-2.5-flash-lite", "gemini-2.5-flash"]
+    return _GEMINI_CHAT_MODELS
+
+
+async def get_llm_response(messages: list, *, task: str = "general") -> str:
+    """Get response using task-aware free provider routing."""
     if not messages or not isinstance(messages, list):
         return _normalize_response(_rule_based_response([]))
-    # Ensure messages are well-formed
     messages = [
         m for m in messages
         if isinstance(m, dict) and "role" in m and "content" in m
@@ -292,22 +316,28 @@ async def get_llm_response(messages: list) -> str:
     if not messages:
         return _normalize_response(_rule_based_response([]))
 
+    task_name = (task or "general").strip().lower()
+    op_label = "complete" if task_name == "general" else f"complete:{task_name}"
     p_chars = _prompt_chars(messages)
-    for provider in _provider_order():
+    for provider in _provider_order_for_task(task_name):
         if _is_disabled(provider):
             continue
         started = time.monotonic()
         try:
             if provider == "groq":
-                out = _normalize_response(await _groq_complete(messages))
+                out = _normalize_response(
+                    await _groq_complete(messages, models=_groq_models_for_task(task_name))
+                )
             elif provider == "gemini":
-                out = _normalize_response(await _gemini_complete(messages))
+                out = _normalize_response(
+                    await _gemini_complete(messages, models=_gemini_models_for_task(task_name))
+                )
             else:
                 out = _normalize_response(await _huggingface_complete(messages))
             _record_llm_event(
                 provider=provider,
                 model=_last_used_model.get(provider, ""),
-                operation="complete",
+                operation=op_label,
                 status="ok",
                 latency_ms=int((time.monotonic() - started) * 1000),
                 prompt_chars=p_chars,
@@ -320,7 +350,7 @@ async def get_llm_response(messages: list) -> str:
             _record_llm_event(
                 provider=provider,
                 model=_last_used_model.get(provider, ""),
-                operation="complete",
+                operation=op_label,
                 status="error",
                 latency_ms=int((time.monotonic() - started) * 1000),
                 prompt_chars=p_chars,
@@ -332,7 +362,7 @@ async def get_llm_response(messages: list) -> str:
     _record_llm_event(
         provider="rule_based",
         model="fallback",
-        operation="complete",
+        operation=op_label,
         status="fallback",
         latency_ms=0,
         prompt_chars=p_chars,
@@ -418,10 +448,10 @@ _GROQ_CHAT_MODELS = [
 ]
 
 
-async def _groq_complete(messages: list) -> str:
+async def _groq_complete(messages: list, models: list[str] | None = None) -> str:
     client = _get_groq_client()
     last_error = None
-    for model_name in _GROQ_CHAT_MODELS:
+    for model_name in (models or _GROQ_CHAT_MODELS):
         try:
             completion = await client.chat.completions.create(
                 model=model_name,
@@ -480,17 +510,23 @@ _GEMINI_CHAT_MODELS = [
 ]
 
 
-async def _gemini_complete(messages: list) -> str:
+async def _gemini_complete(messages: list, models: list[str] | None = None) -> str:
     import asyncio
     _ensure_gemini_configured()
+    system_parts = [str(m.get("content", "")).strip() for m in messages if m.get("role") == "system" and m.get("content")]
+    system_text = "\n\n".join(system_parts)
     conversation = "\n".join(
         [f"{m['role'].upper()}: {m['content']}" for m in messages if m.get("role") != "system"]
     )
 
     last_error = None
-    for model_name in _GEMINI_CHAT_MODELS:
+    for model_name in (models or _GEMINI_CHAT_MODELS):
         try:
-            model = genai.GenerativeModel(model_name)
+            model = (
+                genai.GenerativeModel(model_name, system_instruction=system_text)
+                if system_text
+                else genai.GenerativeModel(model_name)
+            )
             response = await asyncio.wait_for(
                 asyncio.get_event_loop().run_in_executor(
                     None, lambda m=model: m.generate_content(conversation)

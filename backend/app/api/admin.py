@@ -17,7 +17,7 @@ import uuid
 
 from bson import ObjectId
 from bson.errors import InvalidId
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import JSONResponse
 from jose import JWTError, jwt
 from pydantic import BaseModel, EmailStr
@@ -34,6 +34,7 @@ from app.core.database import (
     admin_audit_logs,
     alerts,
     chat_sessions,
+    knowledge,
     llm_logs,
     symptom_analyses,
     symptom_logs,
@@ -658,6 +659,36 @@ async def admin_delete_chat_log(session_id: str, admin: dict = Depends(require_a
     return {"message": "Chat session deleted."}
 
 
+class AdminKnowledgeTextRequest(BaseModel):
+    source: str
+    category: str = "general"
+    content: str
+
+
+def _chunk_text(text: str, chunk_size: int = 650, overlap: int = 100) -> list[str]:
+    """Split text cleanly into overlapping chunks preserving paragraphs/sentences."""
+    cleaned = " ".join((text or "").replace("\r", "\n").split())
+    if not cleaned:
+        return []
+    chunks: list[str] = []
+    start = 0
+    total = len(cleaned)
+    while start < total:
+        end = min(total, start + chunk_size)
+        if end < total:
+            # Prefer cutting at sentence boundary or whitespace
+            cut = max(cleaned.rfind(". ", start + 200, end), cleaned.rfind("। ", start + 200, end), cleaned.rfind(" ", start + 200, end))
+            if cut > start:
+                end = cut + 1
+        piece = cleaned[start:end].strip()
+        if len(piece) >= 40:
+            chunks.append(piece)
+        if end >= total:
+            break
+        start = max(end - overlap, start + 1)
+    return chunks
+
+
 # ── Audit Trail ───────────────────────────────────────────────
 
 @router.get("/audit-logs")
@@ -675,3 +706,136 @@ async def admin_get_audit_logs(
     except Exception as exc:
         log.warning(f"Admin audit log fetch failed: {exc}")
     return {"count": len(items), "logs": items}
+
+
+# ── RAG Knowledge Base Manager ────────────────────────────────
+
+@router.get("/knowledge")
+async def admin_list_knowledge(_: dict = Depends(require_admin)):
+    """List loaded RAG medical guideline sources and chunk counts."""
+    total_chunks = 0
+    sources: list[dict] = []
+    try:
+        total_chunks = await knowledge().count_documents({})
+        pipeline = [
+            {
+                "$group": {
+                    "_id": {"source": "$source", "category": "$category"},
+                    "chunk_count": {"$sum": 1},
+                    "sample": {"$first": "$content"},
+                    "updated_at": {"$max": "$created_at"},
+                }
+            },
+            {"$sort": {"chunk_count": -1}},
+        ]
+        async for row in knowledge().aggregate(pipeline):
+            key = row.get("_id") or {}
+            sources.append({
+                "source": key.get("source") or "Unknown",
+                "category": key.get("category") or "general",
+                "chunk_count": int(row.get("chunk_count", 0)),
+                "sample": str(row.get("sample") or "")[:200],
+                "updated_at": _iso(row.get("updated_at")),
+            })
+    except Exception as exc:
+        log.warning(f"Knowledge base list failed: {exc}")
+    return {"total_chunks": total_chunks, "sources": sources}
+
+
+@router.post("/knowledge/upload")
+async def admin_upload_knowledge(
+    file: UploadFile = File(...),
+    source: str = Form(""),
+    category: str = Form("guideline"),
+    admin: dict = Depends(require_admin),
+):
+    """Upload a PDF, TXT, or MD medical guideline and index chunks into MongoDB."""
+    filename = (file.filename or "").strip()
+    lower_name = filename.lower()
+    if not lower_name.endswith((".pdf", ".txt", ".md")):
+        raise HTTPException(status_code=400, detail="Only .pdf, .txt, and .md files are supported.")
+
+    raw_bytes = await file.read()
+    if len(raw_bytes) > 15 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="File too large (max 15 MB).")
+
+    extracted_text = ""
+    if lower_name.endswith(".pdf"):
+        try:
+            import fitz
+            doc = fitz.open(stream=raw_bytes, filetype="pdf")
+            pages = [page.get_text("text") for page in doc]
+            doc.close()
+            extracted_text = "\n\n".join(pages)
+        except Exception as exc:
+            log.warning(f"PDF text extraction failed: {exc}")
+            raise HTTPException(status_code=400, detail="Could not read text from this PDF.")
+    else:
+        try:
+            extracted_text = raw_bytes.decode("utf-8", errors="ignore")
+        except Exception:
+            raise HTTPException(status_code=400, detail="Could not decode text file.")
+
+    chunks = _chunk_text(extracted_text)
+    if not chunks:
+        raise HTTPException(status_code=400, detail="No readable text found in file (scanned PDFs need OCR first).")
+    # Safety cap per upload so one huge book doesn't bloat free Atlas M0 storage
+    chunks = chunks[:800]
+
+    clean_source = (source or filename.rsplit(".", 1)[0]).strip()[:120]
+    clean_category = (category or "guideline").strip().lower()[:60]
+    now = datetime.now(timezone.utc)
+    docs = [
+        {
+            "source": clean_source,
+            "category": clean_category,
+            "content": piece,
+            "created_at": now,
+        }
+        for piece in chunks
+    ]
+    await knowledge().insert_many(docs)
+    await _record_audit(admin["email"], "knowledge_uploaded", clean_source, f"{len(docs)} chunks ({clean_category})")
+    return {"source": clean_source, "category": clean_category, "chunks_added": len(docs)}
+
+
+@router.post("/knowledge/text")
+async def admin_add_knowledge_text(
+    data: AdminKnowledgeTextRequest,
+    admin: dict = Depends(require_admin),
+):
+    """Add a pasted medical guideline or healthcare note to the RAG knowledge base."""
+    clean_source = data.source.strip()[:120]
+    clean_category = (data.category or "guideline").strip().lower()[:60]
+    if not clean_source:
+        raise HTTPException(status_code=400, detail="Source title is required.")
+    chunks = _chunk_text(data.content)[:200]
+    if not chunks:
+        raise HTTPException(status_code=400, detail="Please enter at least 40 characters of guideline text.")
+
+    now = datetime.now(timezone.utc)
+    docs = [
+        {
+            "source": clean_source,
+            "category": clean_category,
+            "content": piece,
+            "created_at": now,
+        }
+        for piece in chunks
+    ]
+    await knowledge().insert_many(docs)
+    await _record_audit(admin["email"], "knowledge_added", clean_source, f"{len(docs)} chunks ({clean_category})")
+    return {"source": clean_source, "category": clean_category, "chunks_added": len(docs)}
+
+
+@router.delete("/knowledge")
+async def admin_delete_knowledge(
+    source: str = Query(...),
+    admin: dict = Depends(require_admin),
+):
+    """Delete all knowledge chunks for a given source."""
+    res = await knowledge().delete_many({"source": source})
+    if res.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Knowledge source not found.")
+    await _record_audit(admin["email"], "knowledge_deleted", source, f"deleted={res.deleted_count} chunks")
+    return {"deleted": res.deleted_count, "message": f"Deleted {res.deleted_count} chunks from {source}."}

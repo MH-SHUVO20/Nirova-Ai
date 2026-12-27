@@ -184,6 +184,19 @@ export const adminAPI = {
     api.get(`/admin/chat-logs?q=${encodeURIComponent(q)}&agent_mode=${encodeURIComponent(agentMode)}&limit=${limit}`),
   deleteChat: (sessionId) => api.delete(`/admin/chat-logs/${encodeURIComponent(sessionId)}`),
   auditLogs: (limit = 50) => api.get(`/admin/audit-logs?limit=${limit}`),
+  knowledge: () => api.get('/admin/knowledge'),
+  uploadKnowledge: (file, source, category) => {
+    const form = new FormData()
+    form.append('file', file)
+    form.append('source', source || '')
+    form.append('category', category || 'guideline')
+    return api.post('/admin/knowledge/upload', form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 60000,
+    })
+  },
+  addKnowledgeText: (data) => api.post('/admin/knowledge/text', data),
+  deleteKnowledge: (source) => api.delete(`/admin/knowledge?source=${encodeURIComponent(source)}`),
   resetProviders: () => api.post('/admin/providers/reset'),
   testProviders: () => api.post('/admin/providers/test', {}, { timeout: 60000 }),
 }

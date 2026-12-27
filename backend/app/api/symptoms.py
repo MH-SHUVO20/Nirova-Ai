@@ -100,8 +100,18 @@ def _apply_disease_exclusions(prediction: dict, excluded_diseases: List[str]) ->
 
     if filtered_top:
         replacement = filtered_top[0]
+        new_conf = float(replacement.get("probability", 0.0))
         updated["predicted_disease"] = replacement.get("disease", prediction.get("predicted_disease"))
-        updated["confidence"] = float(replacement.get("probability", prediction.get("confidence", 0.0)))
+        updated["confidence"] = round(new_conf, 3)
+        if new_conf >= 0.7:
+            updated["triage_color"] = "red"
+            updated["recommended_action"] = "Please see a doctor today"
+        elif new_conf >= 0.5:
+            updated["triage_color"] = "yellow"
+            updated["recommended_action"] = "Monitor your symptoms and see a doctor if they worsen"
+        else:
+            updated["triage_color"] = "green"
+            updated["recommended_action"] = "Rest, stay hydrated, and monitor your symptoms"
         return updated
 
     updated["predicted_disease"] = "No non-excluded disease matched"
@@ -199,6 +209,8 @@ class DenguePredictRequest(BaseModel):
 
     @field_validator('symptoms')
     def validate_symptoms(cls, v):
+        if not v:
+            return []
         return _validate_and_filter_symptoms(v)
 
     @field_validator("ns1_result", "igg_result", "igm_result")
@@ -327,9 +339,10 @@ async def predict(
     excluded_diseases = await _get_excluded_diseases(current_user["_id"])
     cached = await cache_get(cache_key)
     if cached:
+        cached_payload = cached.get("prediction") if isinstance(cached, dict) and "prediction" in cached else cached
         cached_prediction = {
-            **cached,
-            "disease_prediction": _apply_disease_exclusions(cached.get("disease_prediction") or {}, excluded_diseases),
+            **cached_payload,
+            "disease_prediction": _apply_disease_exclusions(cached_payload.get("disease_prediction") or {}, excluded_diseases),
         }
         context_saved, context_record_id = await _store_symptom_analysis(
             user_id=current_user["_id"],
@@ -341,6 +354,7 @@ async def predict(
         )
         return {
             "prediction": cached_prediction,
+            "llm_verification": cached.get("llm_verification") if isinstance(cached, dict) else None,
             "from_cache": True,
             "context_saved": context_saved,
             "context_record_id": context_record_id,
@@ -403,15 +417,20 @@ async def predict(
             ml_prediction=dengue_result,
         )
 
-    # Cache for 1 hour
-    await cache_set(cache_key, response, ttl_seconds=3600)
+    llm_verification_bundle = {
+        "disease": disease_verification,
+        "dengue": dengue_verification,
+    }
+    # Cache prediction + verification together so cached hits stay complete
+    await cache_set(
+        cache_key,
+        {"prediction": response, "llm_verification": llm_verification_bundle},
+        ttl_seconds=3600,
+    )
 
     return {
         "prediction": response,
-        "llm_verification": {
-            "disease": disease_verification,
-            "dengue": dengue_verification,
-        },
+        "llm_verification": llm_verification_bundle,
         "from_cache": False,
         "context_saved": context_saved,
         "context_record_id": context_record_id,
@@ -490,21 +509,23 @@ async def predict_dengue_only(
     cache_key = f"predict_dengue:{hashlib.sha256(json.dumps(cache_payload, sort_keys=True).encode()).hexdigest()[:24]}"
     cached = await cache_get(cache_key)
     if cached:
+        cached_payload = cached.get("prediction") if isinstance(cached, dict) and "prediction" in cached else cached
         context_saved, context_record_id = await _store_symptom_analysis(
             user_id=current_user["_id"],
             symptoms=data.symptoms,
             analysis_mode="dengue_only",
             disease_prediction=None,
-            dengue_prediction=cached.get("dengue_prediction"),
+            dengue_prediction=cached_payload.get("dengue_prediction"),
             extra={
-                "lab_inputs_used": cached.get("lab_inputs_used"),
+                "lab_inputs_used": cached_payload.get("lab_inputs_used"),
                 "age": data.age,
                 "district": data.district,
                 "from_cache": True,
             },
         )
         return {
-            "prediction": cached,
+            "prediction": cached_payload,
+            "llm_verification": cached.get("llm_verification") if isinstance(cached, dict) else None,
             "from_cache": True,
             "context_saved": context_saved,
             "context_record_id": context_record_id,
@@ -547,7 +568,11 @@ async def predict_dengue_only(
         ml_prediction=dengue_result,
     )
 
-    await cache_set(cache_key, response, ttl_seconds=3600)
+    await cache_set(
+        cache_key,
+        {"prediction": response, "llm_verification": dengue_verification},
+        ttl_seconds=3600,
+    )
     return {
         "prediction": response,
         "llm_verification": dengue_verification,

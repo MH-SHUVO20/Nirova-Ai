@@ -115,13 +115,26 @@ def predict_dengue_raw(feature_values: dict) -> Optional[dict]:
     return None
 
 
+def _to_float_feature(col: str, val) -> float:
+    if val is None:
+        return 0.0
+    if col == "Gender" and isinstance(val, str):
+        low = val.strip().lower()
+        if low in {"f", "female", "woman", "0"}:
+            return 0.0
+        if low in {"m", "male", "man", "1"}:
+            return 1.0
+        return 1.0
+    return float(val)
+
+
 def _run_model(feature_values: dict) -> dict:
     """Run the XGBoost dengue classifier"""
     # Build feature vector in correct order
     features = np.zeros(len(_feature_columns), dtype=np.float32)
     for i, col in enumerate(_feature_columns):
         if col in feature_values:
-            features[i] = float(feature_values[col])
+            features[i] = _to_float_feature(col, feature_values[col])
 
     probabilities = _model.predict_proba([features])[0]
     prediction = int(_model.predict([features])[0])
@@ -184,7 +197,7 @@ def _format_result(prediction: int, probability: float) -> dict:
         "probability_percent": f"{round(probability * 100, 1)}%",
         "urgency": urgency,
         "recommended_action": action,
-        "clinical_note": "IgG and NS1 tests are most reliable for dengue diagnosis in Bangladesh",
+        "clinical_note": "NS1 (days 1-5) and IgM (day 5+) indicate acute dengue; IgG alone usually reflects past or secondary exposure. Always confirm with CBC/platelets and a doctor.",
         "model": "XGBoost model" if _is_loaded else "Rule-based fallback",
         "disclaimer": "এই সেবা কেবল তথ্যগত সহায়তা দেয়; এটি নিবন্ধিত চিকিৎসকের পরামর্শ, রোগ নির্ণয় বা চিকিৎসার বিকল্প নয়। "
                   "This does not replace professional medical consultation, diagnosis, or treatment"

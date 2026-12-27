@@ -113,8 +113,18 @@ async def _llm_fallback(symptoms: List[str]) -> dict:
         {"role": "user", "content": f"Symptoms: {', '.join(symptoms)}"},
     ]
     try:
-        llm_result = await get_llm_response(prompt)
-        return json.loads(llm_result)
+        llm_result = await get_llm_response(prompt, task="verify")
+        cleaned = (llm_result or "").strip()
+        if "```json" in cleaned:
+            cleaned = cleaned.split("```json", 1)[1].split("```", 1)[0].strip()
+        elif "```" in cleaned:
+            cleaned = cleaned.split("```", 1)[1].split("```", 1)[0].strip()
+        if not cleaned.startswith("{"):
+            import re
+            match = re.search(r"\{[\s\S]*\}", cleaned)
+            if match:
+                cleaned = match.group(0)
+        return json.loads(cleaned)
     except Exception as e:
         log.error(f"LLM fallback failed: {e}")
         return {
@@ -122,7 +132,7 @@ async def _llm_fallback(symptoms: List[str]) -> dict:
             "confidence": 0.0,
             "triage_color": "red",
             "emergency_drug_suggestions": [],
-            "recommended_action": "Seek emergency care immediately.",
+            "recommended_action": "Please consult a licensed doctor for proper evaluation.",
             "disclaimer": "AI fallback failed. Please consult a doctor.",
         }
 
@@ -153,6 +163,19 @@ def _run_model(symptoms: List[str]) -> dict:
                 features[_symptom_index[best_match]] = 1.0
                 matched_symptoms.append(best_match)
                 log.info(f"Fuzzy symptom match: '{clean}' → '{best_match}'")
+
+    if not matched_symptoms:
+        return {
+            "predicted_disease": "Insufficient recognized symptoms",
+            "confidence": 0.0,
+            "triage_color": "green",
+            "recommended_action": "Please select or describe specific symptoms (e.g., high fever, headache, cough, nausea) or consult a doctor.",
+            "top3_predictions": [],
+            "symptoms_recognized": [],
+            "model": "XGBoost model" if _is_loaded else "Rule-based fallback",
+            "disclaimer": "এই সেবা কেবল তথ্যগত সহায়তা দেয়; এটি নিবন্ধিত চিকিৎসকের পরামর্শ, রোগ নির্ণয় বা চিকিৎসার বিকল্প নয়। "
+                          "This does not replace professional medical consultation, diagnosis, or treatment",
+        }
 
     probabilities = _model.predict_proba([features])[0]
     predicted_idx = int(np.argmax(probabilities))

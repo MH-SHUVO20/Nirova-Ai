@@ -179,7 +179,15 @@ class HealthAnalyticsEngine:
             frequency_map[symptom]["count"] += 1
             severity = log.get("severity", 5)
             frequency_map[symptom]["severities"].append(severity)
-            reported_date = log.get("created_at", datetime.utcnow())
+            reported_date = log.get("date") or log.get("created_at") or datetime.now(timezone.utc)
+            if isinstance(reported_date, datetime) and reported_date.tzinfo is None:
+                reported_date = reported_date.replace(tzinfo=timezone.utc)
+            elif isinstance(reported_date, str):
+                try:
+                    parsed = datetime.fromisoformat(reported_date.replace("Z", "+00:00"))
+                    reported_date = parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+                except ValueError:
+                    reported_date = datetime.now(timezone.utc)
             frequency_map[symptom]["dates"].append(reported_date)
             frequency_map[symptom]["last_date"] = reported_date
         
@@ -210,7 +218,15 @@ class HealthAnalyticsEngine:
         }
         
         for log in symptom_logs:
-            date = log.get("created_at", datetime.utcnow())
+            date = log.get("date") or log.get("created_at") or datetime.now(timezone.utc)
+            if isinstance(date, datetime) and date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            elif isinstance(date, str):
+                try:
+                    parsed = datetime.fromisoformat(date.replace("Z", "+00:00"))
+                    date = parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+                except ValueError:
+                    date = datetime.now(timezone.utc)
             
             # Day of week analysis
             day_name = date.strftime("%A")
@@ -243,8 +259,20 @@ class HealthAnalyticsEngine:
         if not symptom_logs:
             return {}
         
-        # Sort by date
-        sorted_logs = sorted(symptom_logs, key=lambda x: x.get("created_at", datetime.utcnow()))
+        # Sort by date (normalize naive/aware/ISO strings safely)
+        def _log_sort_key(entry: dict) -> datetime:
+            raw = entry.get("date") or entry.get("created_at") or datetime.now(timezone.utc)
+            if isinstance(raw, datetime):
+                return raw.replace(tzinfo=timezone.utc) if raw.tzinfo is None else raw
+            if isinstance(raw, str):
+                try:
+                    parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+                except ValueError:
+                    pass
+            return datetime.now(timezone.utc)
+
+        sorted_logs = sorted(symptom_logs, key=_log_sort_key)
         
         # Calculate moving average of severity (7-day window)
         severities = [log.get("severity", 5) for log in sorted_logs]
@@ -451,7 +479,7 @@ class HealthAnalyticsEngine:
         
         # Insight 2: Trend insight
         severity_trend = metrics.get("severity_trends", {}).get("severity_trend")
-        if severity_trend == TrendDirection.IMPROVED:
+        if severity_trend == TrendDirection.IMPROVING:
             insights.append(PersonalizedInsight(
                 insight_type="positive_opportunity",
                 title="Health Improvement Detected",

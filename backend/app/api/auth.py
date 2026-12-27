@@ -13,6 +13,8 @@ from app.core.auth import hash_password, verify_password, create_token, get_curr
 from app.core.config import settings
 from app.core.redis_client import is_rate_limited
 from datetime import datetime, timedelta, timezone
+from pymongo import ReturnDocument
+import asyncio
 import secrets
 import hashlib
 import hmac
@@ -30,7 +32,24 @@ PASSWORD_RESET_MAX_ATTEMPTS = 5
 
 
 def _hash_reset_otp(email: str, otp: str) -> str:
-    return hashlib.sha256(f"{email}:{otp}".encode()).hexdigest()
+    return hmac.new(
+        settings.SECRET_KEY.encode(),
+        f"{email}:{otp}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _validate_password_strength(password: str) -> None:
+    if len(password) < 8 or len(password) > 128:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must be between 8 and 128 characters long",
+        )
+    if not any(c.isalpha() for c in password) or not any(c.isdigit() for c in password):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must contain at least one letter and one number",
+        )
 
 
 def _client_ip(request: Request) -> str:
@@ -181,7 +200,7 @@ class ResetPasswordRequest(BaseModel):
     email: EmailStr
     token: str = ""
     code: str | None = None
-    new_password: str
+    new_password: str = Field(..., min_length=8, max_length=128)
 
 
 # ── Response Models ──
@@ -240,19 +259,20 @@ async def register(data: RegisterRequest, request: Request):
     Create a new NirovaAI account.
     Password is hashed before storage — we never store plain passwords.
     """
+    ip_key = _client_ip(request)
+    if await is_rate_limited(
+        f"rl:register:ip:{ip_key}",
+        10,
+        RATE_LIMIT_WINDOW_SECONDS,
+    ):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many registration attempts. Please try again later.",
+        )
+
     # Check if email already exists
     normalized_email = _normalize_email(data.email)
-    # Password complexity: min 8 chars, at least 1 letter + 1 digit
-    if len(data.password) < 8:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Password must be at least 8 characters long",
-        )
-    if not any(c.isalpha() for c in data.password) or not any(c.isdigit() for c in data.password):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Password must contain at least one letter and one number",
-        )
+    _validate_password_strength(data.password)
     existing = await users().find_one({"email": normalized_email})
     if existing:
         raise HTTPException(
@@ -348,8 +368,12 @@ async def login(data: LoginRequest, request: Request):
 @router.post("/logout")
 async def logout(request: Request):
     """Clear the authentication cookie and revoke the JWT token."""
-    # Blacklist the current token so it can't be reused
+    # Blacklist the current token (cookie or Bearer header) so it can't be reused
     token = request.cookies.get(settings.AUTH_COOKIE_NAME)
+    if not token:
+        auth_header = request.headers.get("Authorization")
+        if auth_header and auth_header.startswith("Bearer "):
+            token = auth_header.split(" ", 1)[1].strip()
     if token:
         try:
             from app.core.auth import decode_token
@@ -440,9 +464,9 @@ async def forgot_password(data: ForgotPasswordRequest, request: Request):
         },
     )
 
-    sent = _send_reset_email(normalized_email, otp, expires_at)
+    sent = await asyncio.to_thread(_send_reset_email, normalized_email, otp, expires_at)
 
-    preview_enabled = settings.ENABLE_RESET_TOKEN_PREVIEW or settings.DEBUG
+    preview_enabled = bool(settings.DEBUG)
     preview_token = otp if preview_enabled else None
 
     if sent:
@@ -497,58 +521,68 @@ async def _verify_reset_otp_or_raise(email: str, raw_code: str, request: Request
     if len(clean_code) != 6 or not clean_code.isdigit():
         raise HTTPException(status_code=400, detail="Please enter a valid 6-digit code.")
 
-    user = await users().find_one({"email": normalized_email})
-    stored_hash = user.get("password_reset_otp_hash") if user else None
-    expires_at = user.get("password_reset_expires_at") if user else None
+    now = datetime.now(timezone.utc)
+    updated_user = await users().find_one_and_update(
+        {
+            "email": normalized_email,
+            "password_reset_otp_hash": {"$exists": True},
+            "password_reset_expires_at": {"$gt": now},
+            "password_reset_attempts": {"$lt": PASSWORD_RESET_MAX_ATTEMPTS},
+        },
+        {"$inc": {"password_reset_attempts": 1}},
+        return_document=ReturnDocument.AFTER,
+    )
 
-    if not user or not stored_hash or not expires_at:
+    if not updated_user:
+        # Clean up expired/exhausted records if present
+        existing = await users().find_one({"email": normalized_email}, {"password_reset_expires_at": 1, "password_reset_attempts": 1})
+        if existing:
+            exp = existing.get("password_reset_expires_at")
+            if isinstance(exp, datetime) and exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            if exp and exp <= now:
+                await users().update_one({"_id": existing["_id"]}, {"$unset": _RESET_FIELDS_UNSET})
+                raise HTTPException(status_code=400, detail="This verification code has expired. Please request a new one.")
+            if int(existing.get("password_reset_attempts", 0)) >= PASSWORD_RESET_MAX_ATTEMPTS:
+                await users().update_one({"_id": existing["_id"]}, {"$unset": _RESET_FIELDS_UNSET})
+                raise HTTPException(status_code=429, detail="Too many wrong attempts. Please request a new code.")
         raise HTTPException(status_code=400, detail="Invalid or expired verification code. Please request a new one.")
 
-    if isinstance(expires_at, datetime) and expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
-    if expires_at < datetime.now(timezone.utc):
-        await users().update_one({"_id": user["_id"]}, {"$unset": _RESET_FIELDS_UNSET})
-        raise HTTPException(status_code=400, detail="This verification code has expired. Please request a new one.")
-
-    attempts = int(user.get("password_reset_attempts", 0))
-    if attempts >= PASSWORD_RESET_MAX_ATTEMPTS:
-        await users().update_one({"_id": user["_id"]}, {"$unset": _RESET_FIELDS_UNSET})
-        raise HTTPException(status_code=429, detail="Too many wrong attempts. Please request a new code.")
-
+    stored_hash = updated_user.get("password_reset_otp_hash") or ""
     candidate_hash = _hash_reset_otp(normalized_email, clean_code)
     if not hmac.compare_digest(candidate_hash, stored_hash):
-        new_attempts = attempts + 1
-        if new_attempts >= PASSWORD_RESET_MAX_ATTEMPTS:
-            await users().update_one({"_id": user["_id"]}, {"$unset": _RESET_FIELDS_UNSET})
+        attempts = int(updated_user.get("password_reset_attempts", 0))
+        if attempts >= PASSWORD_RESET_MAX_ATTEMPTS:
+            await users().update_one({"_id": updated_user["_id"]}, {"$unset": _RESET_FIELDS_UNSET})
             raise HTTPException(
                 status_code=429,
                 detail="Too many wrong attempts. This code has been invalidated — please request a new one.",
             )
-        await users().update_one(
-            {"_id": user["_id"]},
-            {"$set": {"password_reset_attempts": new_attempts}},
-        )
-        remaining = PASSWORD_RESET_MAX_ATTEMPTS - new_attempts
+        remaining = PASSWORD_RESET_MAX_ATTEMPTS - attempts
         raise HTTPException(
             status_code=400,
             detail=f"Incorrect code. {remaining} {'attempt' if remaining == 1 else 'attempts'} left.",
         )
 
-    return user, clean_code
+    return updated_user, clean_code
 
 
 @router.post("/verify-reset-code")
 async def verify_reset_code(data: VerifyResetCodeRequest, request: Request):
     """Verify the 6-digit password reset OTP before showing the new-password step."""
-    await _verify_reset_otp_or_raise(data.email, data.code, request)
+    user, _ = await _verify_reset_otp_or_raise(data.email, data.code, request)
+    # Valid OTP verified — refund the pre-incremented attempt so the next /reset-password call succeeds
+    await users().update_one(
+        {"_id": user["_id"], "password_reset_attempts": {"$gt": 0}},
+        {"$inc": {"password_reset_attempts": -1}},
+    )
     return {"valid": True, "message": "Verification code confirmed."}
 
 
 @router.post("/reset-password")
 async def reset_password(data: ResetPasswordRequest, request: Request):
     """Reset account password using email + 6-digit OTP code."""
-    if len(data.new_password) < 8:
-        raise HTTPException(status_code=400, detail="New password must be at least 8 characters.")
+    _validate_password_strength(data.new_password)
 
     raw_code = (data.code if data.code is not None else data.token) or ""
     user, _ = await _verify_reset_otp_or_raise(data.email, raw_code, request)
@@ -556,7 +590,10 @@ async def reset_password(data: ResetPasswordRequest, request: Request):
     await users().update_one(
         {"_id": user["_id"]},
         {
-            "$set": {"hashed_password": hash_password(data.new_password)},
+            "$set": {
+                "hashed_password": hash_password(data.new_password),
+                "password_changed_at": datetime.now(timezone.utc).replace(microsecond=0),
+            },
             "$unset": _RESET_FIELDS_UNSET,
         },
     )

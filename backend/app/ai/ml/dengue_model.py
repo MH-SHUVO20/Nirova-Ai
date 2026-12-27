@@ -128,6 +128,18 @@ def _to_float_feature(col: str, val) -> float:
     return float(val)
 
 
+DENGUE_CLINICAL_NOTE = (
+    "NS1 (days 1-5) and IgM (day 5+) indicate acute dengue; IgG alone may indicate past exposure "
+    "or a possible secondary dengue infection (higher risk of severe dengue). "
+    "Always confirm with CBC/platelets and a doctor. "
+    "Hydrate with ORS and oral fluids. Strictly AVOID NSAIDs and aspirin "
+    "(ibuprofen, diclofenac, naproxen, ketorolac, mefenamic acid, aspirin) due to bleeding risk. "
+    "Seek emergency care immediately (call 999 or Shastho Batayon 16263) for WHO/DGHS warning signs: "
+    "severe abdominal pain, persistent vomiting, mucosal/gum/nose bleeding, lethargy or restlessness, "
+    "cold extremities, or reduced urine output."
+)
+
+
 def _run_model(feature_values: dict) -> dict:
     """Run the XGBoost dengue classifier"""
     # Build feature vector in correct order
@@ -140,7 +152,7 @@ def _run_model(feature_values: dict) -> dict:
     prediction = int(_model.predict([features])[0])
     dengue_probability = float(probabilities[1])  # probability of being positive
 
-    return _format_result(prediction, dengue_probability)
+    return _format_result(prediction, dengue_probability, feature_values)
 
 
 
@@ -151,53 +163,76 @@ def _rule_based(feature_values: dict) -> dict:
     igg = int(bool(feature_values.get("IgG", 0)))
 
     is_positive = bool(ns1 or igm)
-    probability = 0.85 if ns1 else (0.7 if igm else (0.25 if igg else 0.15))
+    igg_only = bool(igg and not ns1 and not igm)
+    probability = 0.85 if ns1 else (0.7 if igm else (0.45 if igg_only else 0.15))
 
     if is_positive and probability >= 0.8:
         urgency = "urgent"
-        action = "High suspicion of dengue. See a doctor today and get CBC/platelets follow-up."
+        action = "High suspicion of acute dengue. See a doctor today and get CBC/platelets follow-up."
     elif is_positive:
         urgency = "high"
-        action = "Possible dengue. Please visit a doctor and consider NS1/IgM testing."
+        action = "Possible acute dengue from positive test results. See a doctor promptly for CBC/platelets monitoring."
+    elif igg_only:
+        urgency = "high"
+        action = (
+            "IgG-only positive: may indicate past exposure or a possible secondary dengue infection "
+            "(which carries higher risk of severe dengue). Please consult a doctor promptly for CBC/platelets "
+            "evaluation and monitor for warning signs."
+        )
     else:
         urgency = "low"
         action = "Low dengue likelihood from provided values; monitor symptoms and seek care if worsening."
 
     return {
-        "result": "Dengue Positive" if is_positive else "Dengue Negative",
+        "result": "Dengue Positive" if is_positive else ("Possible Secondary/Past Dengue (IgG Only)" if igg_only else "Dengue Negative"),
         "is_dengue_positive": is_positive,
         "probability": round(float(probability), 3),
         "probability_percent": f"{round(float(probability) * 100, 1)}%",
         "urgency": urgency,
         "recommended_action": action,
-        "clinical_note": "Rule-based fallback (model unavailable).",
+        "clinical_note": f"Rule-based fallback (model unavailable). {DENGUE_CLINICAL_NOTE}",
         "model": "Rule-based fallback",
         "disclaimer": "This does not replace professional medical consultation, diagnosis, or treatment",
     }
 
 
-def _format_result(prediction: int, probability: float) -> dict:
+def _format_result(prediction: int, probability: float, feature_values: Optional[dict] = None) -> dict:
     """Format dengue prediction into consistent response"""
     is_positive = prediction == 1
+    fv = feature_values or {}
+    ns1 = int(bool(fv.get("NS1", 0)))
+    igm = int(bool(fv.get("IgM", 0)))
+    igg = int(bool(fv.get("IgG", 0)))
+    has_acute_positive = bool(ns1 or igm)
+    igg_only = bool(igg and not ns1 and not igm)
 
     if is_positive and probability >= 0.8:
-        action = "High probability of dengue. See a doctor TODAY and request blood test"
+        action = "High probability of dengue. See a doctor TODAY and request CBC/platelet blood tests."
         urgency = "urgent"
     elif is_positive:
-        action = "Possible dengue. Please visit a doctor and get NS1 antigen test"
+        if has_acute_positive:
+            action = "Possible acute dengue based on positive NS1/IgM. See a doctor promptly and monitor CBC/platelets."
+        else:
+            action = "Possible dengue. Please visit a doctor and consider NS1/IgM testing plus CBC/platelets."
+        urgency = "high"
+    elif igg_only:
+        action = (
+            "IgG-only positive: may indicate past exposure or a possible secondary dengue infection "
+            "(higher severe dengue risk). Consult a doctor promptly for CBC/platelets monitoring."
+        )
         urgency = "high"
     else:
-        action = "Low dengue probability. Continue monitoring symptoms"
+        action = "Low dengue probability. Continue monitoring symptoms and seek care if worsening."
         urgency = "low"
 
     return {
-        "result": "Dengue Positive" if is_positive else "Dengue Negative",
+        "result": "Dengue Positive" if is_positive else ("Possible Secondary/Past Dengue (IgG Only)" if igg_only else "Dengue Negative"),
         "is_dengue_positive": is_positive,
         "probability": round(probability, 3),
         "probability_percent": f"{round(probability * 100, 1)}%",
         "urgency": urgency,
         "recommended_action": action,
-        "clinical_note": "NS1 (days 1-5) and IgM (day 5+) indicate acute dengue; IgG alone usually reflects past or secondary exposure. Always confirm with CBC/platelets and a doctor.",
+        "clinical_note": DENGUE_CLINICAL_NOTE,
         "model": "XGBoost model" if _is_loaded else "Rule-based fallback",
         "disclaimer": "এই সেবা কেবল তথ্যগত সহায়তা দেয়; এটি নিবন্ধিত চিকিৎসকের পরামর্শ, রোগ নির্ণয় বা চিকিৎসার বিকল্প নয়। "
                   "This does not replace professional medical consultation, diagnosis, or treatment"

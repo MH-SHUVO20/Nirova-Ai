@@ -103,18 +103,28 @@ export default function DashboardPage() {
       )}
 
       {/* Stats row */}
-      <div className="grid grid-cols-3 gap-4 mb-6">
-        {[
-          { label: 'Logs This Week', value: timeline?.summary?.total_logs || 0, unit: 'entries' },
-          { label: 'Avg Severity',   value: timeline?.summary?.average_severity || 0, unit: '/ 10' },
-          { label: 'Max Risk Score', value: `${Math.round((timeline?.summary?.max_risk_score || 0) * 100)}`, unit: '%' },
-        ].map((stat) => (
-          <div key={stat.label} className="card text-center">
-            <div className="font-display text-3xl font-bold text-primary-400">{stat.value}</div>
-            <div className="text-slate-500 text-xs mt-1">{stat.unit}</div>
-            <div className="text-slate-400 text-sm mt-1">{stat.label}</div>
-          </div>
-        ))}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
+        {loading ? (
+          [0, 1, 2].map((idx) => (
+            <div key={idx} className="card text-center animate-pulse" aria-busy="true">
+              <div className="h-9 w-16 bg-theme-soft rounded-lg mx-auto" />
+              <div className="h-3 w-12 bg-theme-soft rounded mx-auto mt-2" />
+              <div className="h-4 w-24 bg-theme-soft rounded mx-auto mt-2" />
+            </div>
+          ))
+        ) : (
+          [
+            { label: 'Logs This Week', value: timeline?.summary?.total_logs || 0, unit: 'entries' },
+            { label: 'Avg Severity',   value: timeline?.summary?.average_severity || 0, unit: '/ 10' },
+            { label: 'Max Risk Score', value: `${Math.round((timeline?.summary?.max_risk_score || 0) * 100)}`, unit: '%' },
+          ].map((stat) => (
+            <div key={stat.label} className="card text-center">
+              <div className="font-display text-3xl font-bold text-primary-400">{stat.value}</div>
+              <div className="text-slate-500 text-xs mt-1">{stat.unit}</div>
+              <div className="text-slate-400 text-sm mt-1">{stat.label}</div>
+            </div>
+          ))
+        )}
       </div>
 
       {/* Latest prediction */}
@@ -145,7 +155,7 @@ export default function DashboardPage() {
 
       {/* Quick actions */}
       <h2 className="font-display text-lg font-semibold text-white mb-4">Quick Actions</h2>
-      <div className="grid grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         {quickActions.map(({ to, icon: Icon, label, color, desc }) => (
           <Link key={to} to={to}
             className="card-hover group flex items-center gap-4">

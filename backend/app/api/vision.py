@@ -6,13 +6,15 @@ This module handles AI analysis of medical images:
 - Prescriptions (medicine extraction and safety)
 
 All endpoints use Gemini Vision for multimodal analysis with
-medical safety considerations and fallback error handling.
+medical safety considerations and clean degraded responses.
 """
 
-from datetime import datetime, timezone
+import asyncio
 import base64
+from datetime import datetime, timezone
 import json
 import logging
+import re
 from typing import Optional
 
 import fitz
@@ -22,22 +24,91 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from app.ai.vision.skin_model import analyze_skin_image
 from app.core.auth import get_current_user
 from app.core.config import settings
-
 from app.core.database import vision_analyses
-from app.core.errors import AIProviderError
 
 router = APIRouter(prefix="/vision", tags=["Vision - AI Image Analysis"])
 log = logging.getLogger(__name__)
 
 MAX_FILE_SIZE = 10 * 1024 * 1024
+UPLOAD_CHUNK_SIZE = 1024 * 1024
 MAX_FILENAME_LENGTH = 255
+MAX_PDF_RENDER_PX = 2400
+
+_ALLOWED_IMAGE_TYPES = frozenset({"image/jpeg", "image/jpg", "image/png", "image/webp"})
+_ALLOWED_DOC_TYPES = _ALLOWED_IMAGE_TYPES | {"application/pdf"}
+
+_OCR_UNAVAILABLE_ERROR = "OCR service temporarily unavailable. Please retry or consult a doctor."
+_OCR_UNAVAILABLE_NOTE_BN = (
+    "OCR সেবাটি সাময়িকভাবে অনুপলব্ধ। অনুগ্রহ করে পরে আবার চেষ্টা করুন অথবা মূল কাগজটি নিবন্ধিত চিকিৎসক বা ফার্মাসিস্টকে দেখান।"
+)
+
+_SAFETY_NOTICE_SKIN = (
+    "AI-supported analysis only; not a medical diagnosis. Consult a registered dermatologist. "
+    "For spreading rash with fever, blisters, or swelling, call 999 or 16263. | "
+    "এটি কেবল এআই-ভিত্তিক প্রাথমিক সহায়তা, রোগ নির্ণয় নয়। সঠিক চিকিৎসার জন্য চিকিৎসকের পরামর্শ নিন; "
+    "জ্বরসহ দ্রুত ছড়ানো র‍্যাশ, ফোসকা বা মুখ ফুলে গেলে ৯৯৯ বা ১৬২৬৩ নম্বরে কল করুন।"
+)
+_SAFETY_NOTICE_LAB = (
+    "AI-assisted interpretation only. Always review original lab reports with your doctor. "
+    "For critical or urgent symptoms, call 999 or 16263. | "
+    "এটি কেবল এআই-ভিত্তিক ব্যাখ্যা। সর্বদা মূল ল্যাব রিপোর্ট নিবন্ধিত চিকিৎসককে দেখিয়ে নিশ্চিত হন। "
+    "জরুরি লক্ষণে অবিলম্বে ৯৯৯ বা ১৬২৬৩ নম্বরে কল করুন।"
+)
+_SAFETY_NOTICE_PRESCRIPTION = (
+    "IMPORTANT: Handwriting and decimal doses (e.g., 0.5 mg vs 5 mg) can be misread by AI. "
+    "Always verify medicine names and exact dosages with your pharmacist or doctor before taking. "
+    "For suspected overdose or severe reaction, call 999 or 16263. | "
+    "সতর্কতা: হাতের লেখা ও দশমিক মাত্রা (যেমন ০.৫ মিগ্রা বনাম ৫ মিগ্রা) এআই ভুল পড়তে পারে। "
+    "ওষুধ খাওয়ার আগে অবশ্যই ফার্মাসিস্ট বা চিকিৎসকের সাথে নাম ও মাত্রা যাচাই করুন। "
+    "অতিরিক্ত মাত্রা বা মারাত্মক পার্শ্বপ্রতিক্রিয়ায় ৯৯৯ বা ১৬২৬৩ নম্বরে কল করুন।"
+)
+
+
+def _detect_allowed_mime(file_bytes: bytes, *, allow_pdf: bool = False) -> Optional[str]:
+    """Validate uploaded bytes via magic headers (blocks SVG and spoofed MIME types)."""
+    if not file_bytes or len(file_bytes) < 12:
+        return None
+    if allow_pdf and file_bytes.startswith(b"%PDF-"):
+        return "application/pdf"
+    if file_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if file_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if file_bytes[:4] == b"RIFF" and file_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+async def _read_upload_capped(file: UploadFile, max_size: int = MAX_FILE_SIZE) -> bytes:
+    """Read an upload in chunks and fail fast with HTTP 413 if it exceeds max_size."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        remaining = (max_size + 1) - total
+        if remaining <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="File is too large. Maximum size is 10MB.",
+            )
+        chunk = await file.read(min(UPLOAD_CHUNK_SIZE, remaining))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_size:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="File is too large. Maximum size is 10MB.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 async def _store_analysis(
     *,
     current_user: dict,
     analysis_type: str,
-    file: UploadFile,
+    filename: str,
+    content_type: str,
     file_size: int,
     analysis: dict,
     source_type: str,
@@ -47,15 +118,13 @@ async def _store_analysis(
     Logs errors but doesn't fail the primary response.
     """
     try:
-        if not file.filename:
-            raise ValueError("Missing filename")
-        
+        safe_filename = (filename or "upload")[:MAX_FILENAME_LENGTH]
         result = await vision_analyses().insert_one(
             {
                 "user_id": current_user["_id"],
                 "analysis_type": analysis_type,
-                "filename": file.filename[:MAX_FILENAME_LENGTH],
-                "content_type": file.content_type,
+                "filename": safe_filename,
+                "content_type": content_type,
                 "source_type": source_type,
                 "file_size": file_size,
                 "analysis": analysis,
@@ -65,37 +134,86 @@ async def _store_analysis(
         log.info(f"Saved {analysis_type} analysis for user {current_user['_id']}: {result.inserted_id}")
         return True, str(result.inserted_id)
     except Exception as exc:
-        # Do not fail primary API response on persistence issues
         log.warning(f"Could not save {analysis_type} analysis: {exc}", exc_info=True)
         return False, None
 
 
-def _prepare_gemini_input(file_bytes: bytes, content_type: str) -> tuple[str, str]:
-    """Convert file to Gemini-compatible format (PDF page rendered as JPEG)."""
-    if content_type == "application/pdf":
-        doc = fitz.open(stream=file_bytes, filetype="pdf")
-        if len(doc) == 0:
-            raise ValueError("PDF has no pages")
+def _prepare_gemini_input(file_bytes: bytes, detected_mime: str) -> tuple[str, str, int, Optional[str]]:
+    """Convert file to Gemini-compatible format (PDF page 1 rendered as JPEG with MediaBox cap)."""
+    if detected_mime == "application/pdf":
+        with fitz.open(stream=file_bytes, filetype="pdf") as doc:
+            page_count = len(doc)
+            if page_count == 0:
+                raise ValueError("PDF has no pages")
 
-        page = doc.load_page(0)
-        pix = page.get_pixmap(dpi=220)
-        image_bytes = pix.tobytes("jpeg")
-        return "image/jpeg", base64.b64encode(image_bytes).decode()
+            page = doc.load_page(0)
+            rect = page.mediabox
+            width_pt = float(rect.width)
+            height_pt = float(rect.height)
+            if width_pt <= 0 or height_pt <= 0:
+                raise ValueError("Invalid PDF page dimensions")
+            max_pt = max(width_pt, height_pt)
+            default_zoom = 220.0 / 72.0
+            zoom = min(default_zoom, MAX_PDF_RENDER_PX / max_pt)
+            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+            if pix.width * pix.height > MAX_PDF_RENDER_PX * MAX_PDF_RENDER_PX:
+                raise ValueError("PDF page renders beyond safe pixel limit")
+            image_bytes = pix.tobytes("jpeg")
 
-    if content_type.startswith("image/"):
-        return content_type, base64.b64encode(file_bytes).decode()
+        page_warning = None
+        if page_count > 1:
+            page_warning = (
+                f"This PDF has {page_count} pages. Only page 1 was scanned — "
+                "please upload the remaining pages separately for a complete review."
+            )
+        return "image/jpeg", base64.b64encode(image_bytes).decode(), page_count, page_warning
+
+    if detected_mime in {"image/jpeg", "image/png", "image/webp"}:
+        return detected_mime, base64.b64encode(file_bytes).decode(), 1, None
 
     raise ValueError("Unsupported file type")
 
 
 def _extract_json_block(text: str) -> dict:
     """Extract JSON from potentially wrapped fenced response."""
-    cleaned = text.strip()
+    cleaned = (text or "").strip()
     if "```json" in cleaned:
         cleaned = cleaned.split("```json", 1)[1].split("```", 1)[0]
     elif "```" in cleaned:
         cleaned = cleaned.split("```", 1)[1].split("```", 1)[0]
-    return json.loads(cleaned.strip())
+    try:
+        return json.loads(cleaned.strip())
+    except json.JSONDecodeError:
+        match = re.search(r"\{[\s\S]*\}", cleaned)
+        if not match:
+            raise
+        return json.loads(match.group(0))
+
+
+async def _run_gemini_vision_models(
+    model_candidates: list[str],
+    mime_type: str,
+    file_b64: str,
+    prompt: str,
+) -> Optional[str]:
+    """Call Gemini Vision models off the FastAPI event loop via asyncio.to_thread."""
+    for model_name in model_candidates:
+        try:
+            model = genai.GenerativeModel(model_name)
+            response = await asyncio.to_thread(
+                model.generate_content,
+                [
+                    {"mime_type": mime_type, "data": file_b64},
+                    prompt,
+                ],
+                request_options={"timeout": 30},
+            )
+            if response and getattr(response, "text", None):
+                return response.text
+        except Exception as exc:
+            log.warning(f"Model {model_name} failed: {exc}")
+            continue
+    return None
 
 
 @router.post("/skin")
@@ -105,53 +223,56 @@ async def analyze_skin(
 ):
     """
     Analyze a skin condition from an uploaded image using Gemini Vision.
-    
+
     Returns: Skin condition analysis with severity, possible causes, and care recommendations.
     """
-    # Validate file
-    if not file.content_type or not file.content_type.startswith("image/"):
+    if not file.content_type or file.content_type.lower() not in _ALLOWED_IMAGE_TYPES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Please upload an image file (JPG, PNG, WebP, etc.)"
+            detail="Please upload a valid JPEG, PNG, or WebP image file.",
         )
-    
+
     if not file.filename:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="File must have a name"
+            detail="File must have a name",
         )
 
     try:
-        image_bytes = await file.read()
+        image_bytes = await _read_upload_capped(file, MAX_FILE_SIZE)
+    except HTTPException:
+        raise
     except Exception as e:
         log.error(f"Failed to read uploaded file: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to read file"
+            detail="Failed to read file",
         )
 
-    if len(image_bytes) > MAX_FILE_SIZE:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="Image is too large. Maximum size is 10MB."
-        )
-    
     if len(image_bytes) < 100:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Image is too small or corrupted"
+            detail="Image is too small or corrupted",
+        )
+
+    detected_mime = _detect_allowed_mime(image_bytes, allow_pdf=False)
+    if not detected_mime:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid image content. Only JPEG, PNG, and WebP images are allowed (SVG is not supported).",
         )
 
     try:
-        result = await analyze_skin_image(image_bytes, file.content_type)
+        result = await analyze_skin_image(image_bytes, detected_mime)
 
         if result.get("analyzer") == "unavailable":
-            raise RuntimeError(result.get("error") or "Skin analyzer unavailable")
-        
+            raise RuntimeError("Skin analyzer unavailable")
+
         context_saved, context_record_id = await _store_analysis(
             current_user=current_user,
             analysis_type="skin",
-            file=file,
+            filename=file.filename,
+            content_type=detected_mime,
             file_size=len(image_bytes),
             analysis=result,
             source_type="image",
@@ -160,21 +281,17 @@ async def analyze_skin(
         return {
             "success": True,
             "analysis_type": "skin",
-            "filename": file.filename,
+            "filename": file.filename[:MAX_FILENAME_LENGTH],
             "analysis": result,
             "context_saved": context_saved,
             "context_record_id": context_record_id,
-            "safety_notice": "AI-supported analysis only. For accurate diagnosis, please consult a qualified dermatologist.",
+            "safety_notice": _SAFETY_NOTICE_SKIN,
         }
     except Exception as e:
         log.error(f"Skin analysis error: {e}", exc_info=True)
-        error_text = str(e).lower()
-        detail = "Skin analysis service temporarily unavailable. Please try again later."
-        if "api key" in error_text or "permission" in error_text or "quota" in error_text:
-            detail = "Skin analysis service is unavailable due to AI provider configuration or quota limits. Please contact support."
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=detail
+            detail="Skin analysis service temporarily unavailable. Please try again later or consult a doctor.",
         )
 
 
@@ -185,56 +302,62 @@ async def analyze_lab_report(
 ):
     """
     Analyze a lab report (image or PDF) for AI-assisted interpretation.
-    
+
     Returns: Test results with values, ranges, status, and simple explanations.
-    
-    Safety Note: AI analysis is supplementary only. Always consult your doctor for medical advice.
     """
-    valid_types = ["image/jpeg", "image/png", "image/jpg", "application/pdf"]
-    if not file.content_type or file.content_type not in valid_types:
+    if not file.content_type or file.content_type.lower() not in _ALLOWED_DOC_TYPES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Please upload an image or PDF of your lab report (JPEG, PNG, or PDF)"
+            detail="Please upload a JPEG, PNG, WebP image or PDF of your lab report.",
+        )
+
+    if not file.filename:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="File must have a name",
         )
 
     try:
-        file_bytes = await file.read()
+        file_bytes = await _read_upload_capped(file, MAX_FILE_SIZE)
+    except HTTPException:
+        raise
     except Exception as e:
         log.error(f"Failed to read lab report file: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to read file"
+            detail="Failed to read file",
         )
 
-    if len(file_bytes) > MAX_FILE_SIZE:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="File is too large. Maximum size is 10MB."
-        )
-    
     if len(file_bytes) < 100:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="File is too small or corrupted"
+            detail="File is too small or corrupted",
         )
+
+    detected_mime = _detect_allowed_mime(file_bytes, allow_pdf=True)
+    if not detected_mime:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid file content. Only JPEG, PNG, WebP, and PDF files are allowed (SVG is not supported).",
+        )
+
+    source_type = "pdf" if detected_mime == "application/pdf" else "image"
+    page_warning: Optional[str] = None
 
     try:
         if not settings.GEMINI_API_KEY:
             log.error("GEMINI_API_KEY not configured")
-            raise AIProviderError(
-                provider="Gemini",
-                message="API key not configured",
-                fallback_available=True
-            )
+            raise RuntimeError("GEMINI_API_KEY not configured")
 
         genai.configure(api_key=settings.GEMINI_API_KEY)
-        # Use a supported vision-capable model from the available list
         model_candidates = [
             "models/gemini-2.5-flash",
             "models/gemini-2.5-flash-lite",
         ]
 
-        mime_type, file_b64 = _prepare_gemini_input(file_bytes, file.content_type)
+        mime_type, file_b64, page_count, page_warning = await asyncio.to_thread(
+            _prepare_gemini_input, file_bytes, detected_mime
+        )
 
         prompt = """Analyze this medical lab report image and respond ONLY with a valid JSON object (no additional text):
 {
@@ -257,90 +380,70 @@ async def analyze_lab_report(
 Rules:
 - ONLY output valid JSON
 - Use clear, patient-friendly language
+- Double-check decimal points, units, and negative signs
 - Flag any abnormal or critical values
 - If unable to read clearly, note it in 'notes' field"""
 
-        response = None
-        
-        for model_name in model_candidates:
-            try:
-                model = genai.GenerativeModel(model_name)
-                response = model.generate_content([
-                    {"mime_type": mime_type, "data": file_b64},
-                    prompt,
-                ], request_options={"timeout": 30})
-                if response and response.text:
-                    break
-            except Exception as exc:
-                log.warning(f"Model {model_name} failed: {exc}")
-                continue
+        response_text = await _run_gemini_vision_models(model_candidates, mime_type, file_b64, prompt)
 
-        if not response or not response.text:
-            # Hugging Face OCR fallback
-            try:
-                from transformers import pipeline
-                import io
-                from PIL import Image
-                # Use trocr-base-printed for OCR
-                ocr = pipeline("image-to-text", model="microsoft/trocr-base-printed", tokenizer="microsoft/trocr-base-printed")
-                if file.content_type == "application/pdf":
-                    import fitz
-                    doc = fitz.open(stream=file_bytes, filetype="pdf")
-                    if doc.page_count == 0:
-                        raise ValueError("PDF has no pages")
-                    page = doc.load_page(0)
-                    pix = page.get_pixmap()
-                    image_bytes = pix.tobytes("png")
-                    image = Image.open(io.BytesIO(image_bytes))
-                else:
-                    image = Image.open(io.BytesIO(file_bytes))
-                ocr_text = ocr(image)[0]['generated_text']
-                result = {
-                    "error": None,
-                    "ocr_text": ocr_text,
-                    "notes": "Gemini models unavailable. Used Hugging Face OCR fallback.",
-                    "recommended_action": "consult_doctor",
-                }
-            except Exception as hf_exc:
-                log.error(f"Hugging Face OCR fallback failed: {hf_exc}", exc_info=True)
-                raise RuntimeError(f"No response from any Gemini model, and Hugging Face OCR fallback failed: {hf_exc}")
+        if not response_text:
+            result = {
+                "error": _OCR_UNAVAILABLE_ERROR,
+                "tests": [],
+                "notes": f"{_OCR_UNAVAILABLE_ERROR} {_OCR_UNAVAILABLE_NOTE_BN}",
+                "recommended_action": "consult_doctor",
+            }
         else:
-            result = _extract_json_block(response.text)
+            result = _extract_json_block(response_text)
+            if page_warning:
+                existing_notes = str(result.get("notes") or "").strip()
+                result["notes"] = f"{page_warning} {existing_notes}".strip()
+                result["page_warning"] = page_warning
+                result["pages_total"] = page_count
 
     except json.JSONDecodeError as e:
         log.error(f"Failed to parse lab report analysis JSON: {e}")
         result = {
             "error": "Could not parse lab report format",
-            "notes": "Please make sure the lab report is clear and complete",
+            "tests": [],
+            "notes": f"Please make sure the lab report image is clear and complete. {_OCR_UNAVAILABLE_NOTE_BN}",
             "recommended_action": "consult_doctor",
         }
     except Exception as exc:
         log.error(f"Lab report analysis error: {exc}", exc_info=True)
         result = {
-            "error": "Could not analyze lab report at this time",
-            "notes": "Please try again or consult your doctor with the original report",
+            "error": _OCR_UNAVAILABLE_ERROR,
+            "tests": [],
+            "notes": f"{_OCR_UNAVAILABLE_ERROR} {_OCR_UNAVAILABLE_NOTE_BN}",
             "recommended_action": "consult_doctor",
         }
 
     context_saved, context_record_id = await _store_analysis(
         current_user=current_user,
         analysis_type="lab",
-        file=file,
+        filename=file.filename,
+        content_type=detected_mime,
         file_size=len(file_bytes),
         analysis=result,
-        source_type="pdf" if file.content_type == "application/pdf" else "image",
+        source_type=source_type,
     )
 
-    return {
+    payload = {
         "success": result.get("error") is None,
         "analysis_type": "lab_report",
-        "filename": file.filename,
+        "filename": file.filename[:MAX_FILENAME_LENGTH],
         "analysis": result,
-        "source_type": "pdf" if file.content_type == "application/pdf" else "image",
+        "source_type": source_type,
         "context_saved": context_saved,
         "context_record_id": context_record_id,
-        "safety_notice": "AI-assisted interpretation only. Always discuss lab results with your healthcare provider for accurate diagnosis and treatment recommendations.",
+        "safety_notice": _SAFETY_NOTICE_LAB,
     }
+    if page_warning:
+        payload["page_warning"] = page_warning
+    if result.get("error") is not None:
+        payload["error"] = result["error"]
+        payload["recommended_action"] = "consult_doctor"
+    return payload
 
 
 @router.post("/prescription")
@@ -350,47 +453,52 @@ async def analyze_prescription(
 ):
     """
     Analyze a prescription (image or PDF) for medicine extraction and safety information.
-    
+
     Returns: Medication list, schedule, dosage instructions, and safety warnings.
-    
-    Safety Note: Always confirm medicines with your pharmacist or doctor before taking.
     """
-    valid_types = ["image/jpeg", "image/png", "image/jpg", "application/pdf"]
-    if not file.content_type or file.content_type not in valid_types:
+    if not file.content_type or file.content_type.lower() not in _ALLOWED_DOC_TYPES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Please upload an image or PDF of your prescription (JPEG, PNG, or PDF)"
+            detail="Please upload a JPEG, PNG, WebP image or PDF of your prescription.",
+        )
+
+    if not file.filename:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="File must have a name",
         )
 
     try:
-        file_bytes = await file.read()
+        file_bytes = await _read_upload_capped(file, MAX_FILE_SIZE)
+    except HTTPException:
+        raise
     except Exception as e:
         log.error(f"Failed to read prescription file: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to read file"
+            detail="Failed to read file",
         )
 
-    if len(file_bytes) > MAX_FILE_SIZE:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="File is too large. Maximum size is 10MB."
-        )
-    
     if len(file_bytes) < 100:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="File is too small or corrupted"
+            detail="File is too small or corrupted",
         )
+
+    detected_mime = _detect_allowed_mime(file_bytes, allow_pdf=True)
+    if not detected_mime:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid file content. Only JPEG, PNG, WebP, and PDF files are allowed (SVG is not supported).",
+        )
+
+    source_type = "pdf" if detected_mime == "application/pdf" else "image"
+    page_warning: Optional[str] = None
 
     try:
         if not settings.GEMINI_API_KEY:
             log.error("GEMINI_API_KEY not configured")
-            raise AIProviderError(
-                provider="Gemini",
-                message="API key not configured",
-                fallback_available=True
-            )
+            raise RuntimeError("GEMINI_API_KEY not configured")
 
         genai.configure(api_key=settings.GEMINI_API_KEY)
         model_candidates = [
@@ -398,110 +506,105 @@ async def analyze_prescription(
             "models/gemini-2.5-flash-lite",
         ]
 
-        mime_type, file_b64 = _prepare_gemini_input(file_bytes, file.content_type)
-
-        prompt = (
-            """Analyze this medical prescription image and respond ONLY with a valid JSON object (no additional text):\n"
-            "{ \n"
-            "    \"medications\": [\n"
-            "        {\n"
-            "            \"name\": \"medicine name\",\n"
-            "            \"strength\": \"dosage strength (e.g., 500mg)\",\n"
-            "            \"dose_instruction\": \"dose per use (e.g., 1 tablet)\",\n"
-            "            \"frequency\": \"how often (e.g., twice daily, three times daily)\",\n"
-            "            \"duration\": \"treatment duration (e.g., 5 days, 2 weeks)\",\n"
-            "            \"with_food\": \"yes/no/unknown\",\n"
-            "            \"purpose\": \"why this medicine (if visible)\"\n"
-            "        }\n"
-            "    ],\n"
-            "    \"medication_schedule\": [\n"
-            "        {\"time\": \"morning/noon/evening/night\", \"medicines\": [\"medicine names\"]}\n"
-            "    ],\n"
-            "    \"special_instructions\": [\"specific patient instructions if any\"],\n"
-            "    \"safety_warnings\": [\"important warnings or contradictions\"],\n"
-            "    \"doctor_name\": \"doctor name if visible\",\n"
-            "    \"patient_name\": \"patient name if visible\",\n"
-            "    \"prescription_date\": \"date if visible\",\n"
-            "    \"clarity\": \"high/medium/low\"\n"
-            "}"""
+        mime_type, file_b64, page_count, page_warning = await asyncio.to_thread(
+            _prepare_gemini_input, file_bytes, detected_mime
         )
 
-        response = None
-        for model_name in model_candidates:
-            try:
-                model = genai.GenerativeModel(model_name)
-                response = model.generate_content([
-                    {"mime_type": mime_type, "data": file_b64},
-                    prompt,
-                ], request_options={"timeout": 30})
-                if response and response.text:
-                    break
-            except Exception as exc:
-                log.warning(f"Model {model_name} failed: {exc}")
-                continue
+        prompt = """Analyze this medical prescription image and respond ONLY with a valid JSON object (no additional text):
+{
+  "medications": [
+    {
+      "name": "medicine name",
+      "strength": "dosage strength (e.g., 500mg)",
+      "dose_instruction": "dose per use (e.g., 1 tablet)",
+      "frequency": "how often (e.g., twice daily, three times daily)",
+      "duration": "treatment duration (e.g., 5 days, 2 weeks)",
+      "with_food": "yes/no/unknown",
+      "purpose": "why this medicine (if visible)"
+    }
+  ],
+  "medication_schedule": [
+    {"time": "morning/noon/evening/night", "medicines": ["medicine names"]}
+  ],
+  "special_instructions": ["specific patient instructions if any"],
+  "safety_warnings": ["important warnings, illegible items, or decimal-dose checks"],
+  "doctor_name": "doctor name if visible",
+  "patient_name": "patient name if visible",
+  "prescription_date": "date if visible",
+  "clarity": "high/medium/low"
+}
 
-        if not response or not response.text:
-            # Hugging Face OCR fallback
-            try:
-                from transformers import pipeline
-                import io
-                from PIL import Image
-                ocr = pipeline("image-to-text", model="microsoft/trocr-base-printed", tokenizer="microsoft/trocr-base-printed")
-                if file.content_type == "application/pdf":
-                    import fitz
-                    doc = fitz.open(stream=file_bytes, filetype="pdf")
-                    if doc.page_count == 0:
-                        raise ValueError("PDF has no pages")
-                    page = doc.load_page(0)
-                    pix = page.get_pixmap()
-                    image_bytes = pix.tobytes("png")
-                    image = Image.open(io.BytesIO(image_bytes))
-                else:
-                    image = Image.open(io.BytesIO(file_bytes))
-                ocr_text = ocr(image)[0]['generated_text']
-                result = {
-                    "error": None,
-                    "ocr_text": ocr_text,
-                    "notes": "Gemini models unavailable. Used Hugging Face OCR fallback.",
-                    "safety_warnings": ["Gemini models unavailable. Used Hugging Face OCR fallback. Please confirm with your pharmacist."],
-                }
-            except Exception as hf_exc:
-                log.error(f"Hugging Face OCR fallback failed: {hf_exc}", exc_info=True)
-                raise RuntimeError(f"No response from any Gemini model, and Hugging Face OCR fallback failed: {hf_exc}")
+Rules:
+- ONLY output valid JSON
+- Never guess illegible handwritten medicine names or doses; mark them as "unclear — verify with pharmacist"
+- Flag decimal doses (e.g., 0.5 mg vs 5 mg, 0.25 mg vs 2.5 mg) in safety_warnings for manual pharmacist check"""
+
+        response_text = await _run_gemini_vision_models(model_candidates, mime_type, file_b64, prompt)
+
+        if not response_text:
+            result = {
+                "error": _OCR_UNAVAILABLE_ERROR,
+                "medications": [],
+                "recommended_action": "consult_doctor",
+                "safety_warnings": [
+                    f"{_OCR_UNAVAILABLE_ERROR} {_OCR_UNAVAILABLE_NOTE_BN}"
+                ],
+            }
         else:
-            result = _extract_json_block(response.text)
+            result = _extract_json_block(response_text)
+            if page_warning:
+                warnings = result.get("safety_warnings")
+                if not isinstance(warnings, list):
+                    warnings = []
+                warnings.insert(0, page_warning)
+                result["safety_warnings"] = warnings
+                result["page_warning"] = page_warning
+                result["pages_total"] = page_count
 
     except json.JSONDecodeError as e:
         log.error(f"Failed to parse prescription analysis JSON: {e}")
         result = {
             "error": "Could not parse prescription format",
             "medications": [],
-            "safety_warnings": ["Could not read prescription clearly. Please confirm with your pharmacist."],
+            "recommended_action": "consult_doctor",
+            "safety_warnings": [
+                f"Could not read prescription clearly. Please confirm with your pharmacist. {_OCR_UNAVAILABLE_NOTE_BN}"
+            ],
         }
     except Exception as exc:
         log.error(f"Prescription analysis error: {exc}", exc_info=True)
         result = {
-            "error": "Could not analyze prescription at this time",
+            "error": _OCR_UNAVAILABLE_ERROR,
             "medications": [],
-            "safety_warnings": ["Please try again or confirm medicine details with your pharmacist."],
+            "recommended_action": "consult_doctor",
+            "safety_warnings": [
+                f"{_OCR_UNAVAILABLE_ERROR} {_OCR_UNAVAILABLE_NOTE_BN}"
+            ],
         }
 
     context_saved, context_record_id = await _store_analysis(
         current_user=current_user,
         analysis_type="prescription",
-        file=file,
+        filename=file.filename,
+        content_type=detected_mime,
         file_size=len(file_bytes),
         analysis=result,
-        source_type="pdf" if file.content_type == "application/pdf" else "image",
+        source_type=source_type,
     )
 
-    return {
+    payload = {
         "success": result.get("error") is None,
         "analysis_type": "prescription",
-        "filename": file.filename,
+        "filename": file.filename[:MAX_FILENAME_LENGTH],
         "analysis": result,
-        "source_type": "pdf" if file.content_type == "application/pdf" else "image",
+        "source_type": source_type,
         "context_saved": context_saved,
         "context_record_id": context_record_id,
-        "safety_notice": "IMPORTANT: Always confirm medicine names and dosages with your pharmacist or doctor before taking. Do not rely solely on AI analysis.",
+        "safety_notice": _SAFETY_NOTICE_PRESCRIPTION,
     }
+    if page_warning:
+        payload["page_warning"] = page_warning
+    if result.get("error") is not None:
+        payload["error"] = result["error"]
+        payload["recommended_action"] = "consult_doctor"
+    return payload

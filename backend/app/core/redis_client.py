@@ -23,6 +23,32 @@ log = logging.getLogger(__name__)
 # Global Redis client
 _redis = None
 _local_rate_limits = {}
+_LOCAL_CACHE_MAX_ENTRIES = 2000
+
+
+def _prune_rate_limits(now: float) -> None:
+    if len(_local_rate_limits) < _LOCAL_CACHE_MAX_ENTRIES:
+        return
+    expired = [k for k, v in _local_rate_limits.items() if v.get("expires_at", 0.0) <= now]
+    for k in expired:
+        _local_rate_limits.pop(k, None)
+    if len(_local_rate_limits) >= _LOCAL_CACHE_MAX_ENTRIES:
+        # Evict earliest-expiring entries to stay bounded on 1 GB RAM
+        oldest = sorted(_local_rate_limits.items(), key=lambda kv: kv[1].get("expires_at", 0.0))
+        for k, _ in oldest[: len(_local_rate_limits) // 4]:
+            _local_rate_limits.pop(k, None)
+
+
+def _prune_blacklist(now: float) -> None:
+    if len(_local_blacklist) < _LOCAL_CACHE_MAX_ENTRIES:
+        return
+    expired = [k for k, exp in _local_blacklist.items() if exp <= now]
+    for k in expired:
+        _local_blacklist.pop(k, None)
+    if len(_local_blacklist) >= _LOCAL_CACHE_MAX_ENTRIES:
+        oldest = sorted(_local_blacklist.items(), key=lambda kv: kv[1])
+        for k, _ in oldest[: len(_local_blacklist) // 4]:
+            _local_blacklist.pop(k, None)
 
 
 async def connect_redis():
@@ -44,7 +70,10 @@ async def connect_redis():
             _redis = aioredis.from_url(
                 upstash_url,
                 password=settings.UPSTASH_REDIS_TOKEN,
-                decode_responses=True
+                decode_responses=True,
+                socket_connect_timeout=2,
+                socket_timeout=2,
+                health_check_interval=30,
             )
         elif settings.REDIS_URL:
             # Local development: Redis running in Docker
@@ -57,7 +86,10 @@ async def connect_redis():
                 raise ValueError("Redis URL must start with redis://, rediss://, or unix://")
             _redis = aioredis.from_url(
                 redis_url,
-                decode_responses=True
+                decode_responses=True,
+                socket_connect_timeout=2,
+                socket_timeout=2,
+                health_check_interval=30,
             )
 
         if _redis:
@@ -119,22 +151,25 @@ async def cache_delete(key: str):
 async def is_rate_limited(key: str, max_requests: int, window_seconds: int) -> bool:
     """
     Return True if request quota is exceeded within the given window.
-    Uses Redis INCR/EXPIRE when available; falls back to local process memory.
+    Uses Redis pipeline (INCR + TTL) when available; falls back to bounded local memory.
     """
     if max_requests <= 0:
         return False
 
     if _redis:
         try:
-            count = await _redis.incr(key)
-            if count == 1:
+            pipe = _redis.pipeline(transaction=True)
+            pipe.incr(key)
+            pipe.ttl(key)
+            count, ttl = await pipe.execute()
+            if count == 1 or ttl == -1:
                 await _redis.expire(key, window_seconds)
             return count > max_requests
         except Exception as e:
-            import logging
-            logging.getLogger(__name__).warning(f"Redis is_rate_limited failed for key {key}: {e}")
+            log.warning(f"Redis is_rate_limited failed for key {key}: {e}")
 
     now = time.time()
+    _prune_rate_limits(now)
     entry = _local_rate_limits.get(key)
 
     if not entry or entry["expires_at"] <= now:
@@ -160,7 +195,9 @@ async def blacklist_token(token_jti: str, expires_in_seconds: int) -> None:
             log.warning(f"Redis blacklist_token failed: {e}")
 
     # Fallback to local memory
-    _local_blacklist[token_jti] = time.time() + expires_in_seconds
+    now = time.time()
+    _prune_blacklist(now)
+    _local_blacklist[token_jti] = now + expires_in_seconds
 
 
 async def is_token_blacklisted(token_jti: str) -> bool:

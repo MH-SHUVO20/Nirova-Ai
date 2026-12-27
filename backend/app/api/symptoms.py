@@ -21,6 +21,7 @@ from app.ai.llm_verifier import verify_disease_prediction, verify_dengue_predict
 from app.core.rate_limit import limiter
 from app.tasks.health_timeline import get_user_health_timeline
 from datetime import datetime, timezone
+import asyncio
 import hashlib
 import json
 import logging
@@ -34,6 +35,47 @@ SYMPTOM_ALIASES = {
     "shortness_of_breath": "breathlessness",
     "rash": "skin_rash",
 }
+
+RED_FLAG_SYMPTOMS = {
+    "chest_pain",
+    "breathlessness",
+    "coma",
+    "altered_sensorium",
+    "stomach_bleeding",
+    "bloody_stool",
+    "slurred_speech",
+    "weakness_of_one_body_side",
+    "stiff_neck",
+}
+
+
+def _safe_iso(value) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.isoformat()
+    return str(value)
+
+
+def _apply_red_flag_override(prediction: dict, symptoms: List[str]) -> dict:
+    """Prevent exclusions or low model confidence from hiding emergency symptoms."""
+    matched_red_flags = sorted(s for s in (symptoms or []) if s in RED_FLAG_SYMPTOMS)
+    if not matched_red_flags or not isinstance(prediction, dict):
+        return prediction
+    updated = {**prediction}
+    updated["triage_color"] = "red"
+    updated["red_flag_symptoms"] = matched_red_flags
+    warning = (
+        f"Emergency red-flag symptom(s) detected ({', '.join(matched_red_flags)}). "
+        "Seek immediate emergency care — call 999 or Shastho Batayon 16263."
+    )
+    updated["red_flag_warning"] = warning
+    existing_action = str(updated.get("recommended_action") or "").strip()
+    if "999" not in existing_action:
+        updated["recommended_action"] = warning
+    return updated
 
 
 def _normalize_symptoms(symptoms: List[str]) -> List[str]:
@@ -243,9 +285,10 @@ async def log_symptoms(
     """
     user_id = current_user["_id"]
 
-    # Run ML prediction immediately, then apply user's disease exclusions.
+    # Run ML prediction immediately, then apply user's disease exclusions and red-flag guard.
     excluded_diseases = await _get_excluded_diseases(user_id)
     prediction = _apply_disease_exclusions(await predict_disease(data.symptoms), excluded_diseases)
+    prediction = _apply_red_flag_override(prediction, data.symptoms)
 
     # Save to MongoDB
     log_entry = {
@@ -268,8 +311,9 @@ async def log_symptoms(
     result = await symptom_logs().insert_one(log_entry)
     log_id = str(result.inserted_id)
 
-    # Create a health alert if risk is high
-    if prediction.get("confidence", 0) >= 0.7:
+    # Create a health alert if risk is high or a red-flag symptom is present
+    is_high_risk = prediction.get("confidence", 0) >= 0.7 or prediction.get("triage_color") == "red"
+    if is_high_risk:
         await alerts().insert_one({
             "user_id": user_id,
             "disease": prediction.get("predicted_disease"),
@@ -307,7 +351,7 @@ async def log_symptoms(
         "message": "Symptoms logged successfully",
         "prediction": prediction,
         "llm_verification": llm_verification,
-        "high_risk_alert": prediction.get("confidence", 0) >= 0.7,
+        "high_risk_alert": is_high_risk,
         "context_saved": context_saved,
         "context_record_id": context_record_id,
     }
@@ -324,25 +368,35 @@ async def predict(
     Get a disease prediction without saving to history.
     If NS1/IgG/IgM values are provided, also runs the dengue-specific model.
     """
-    # Cache key must include all model-affecting inputs.
+    # Resolve demographics (preserve explicit age=0 for infants).
     normalized_symptoms = sorted(_normalize_symptoms(data.symptoms))
+    excluded_diseases = await _get_excluded_diseases(current_user["_id"])
+    user_gender = current_user.get("gender")  # 0=female, 1=male
+    resolved_gender = user_gender if user_gender is not None else 1
+    current_age = current_user.get("age")
+    resolved_age = data.age if data.age is not None else (current_age if current_age is not None else 25)
+
+    # Cache key must include all model- and verification-affecting inputs.
     cache_payload = {
         "user_id": str(current_user["_id"]),
         "symptoms": normalized_symptoms,
         "ns1_result": data.ns1_result,
         "igg_result": data.igg_result,
         "igm_result": data.igm_result,
-        "age": data.age,
+        "age": resolved_age,
+        "gender": resolved_gender,
         "district": data.district,
+        "excluded_diseases": sorted({_normalize_disease_name(d) for d in excluded_diseases if d}),
     }
     cache_key = f"predict:{hashlib.sha256(json.dumps(cache_payload, sort_keys=True).encode()).hexdigest()[:24]}"
-    excluded_diseases = await _get_excluded_diseases(current_user["_id"])
     cached = await cache_get(cache_key)
     if cached:
         cached_payload = cached.get("prediction") if isinstance(cached, dict) and "prediction" in cached else cached
+        cached_disease = _apply_disease_exclusions(cached_payload.get("disease_prediction") or {}, excluded_diseases)
+        cached_disease = _apply_red_flag_override(cached_disease, normalized_symptoms)
         cached_prediction = {
             **cached_payload,
-            "disease_prediction": _apply_disease_exclusions(cached_payload.get("disease_prediction") or {}, excluded_diseases),
+            "disease_prediction": cached_disease,
         }
         context_saved, context_record_id = await _store_symptom_analysis(
             user_id=current_user["_id"],
@@ -350,7 +404,7 @@ async def predict(
             analysis_mode="predict",
             disease_prediction=cached_prediction.get("disease_prediction"),
             dengue_prediction=cached_prediction.get("dengue_prediction"),
-            extra={"age": data.age, "district": data.district, "has_lab_values": cached_prediction.get("has_lab_values"), "from_cache": True},
+            extra={"age": resolved_age, "district": data.district, "has_lab_values": cached_prediction.get("has_lab_values"), "from_cache": True},
         )
         return {
             "prediction": cached_prediction,
@@ -362,6 +416,7 @@ async def predict(
 
     # Always run general disease classifier
     disease_result = _apply_disease_exclusions(await predict_disease(normalized_symptoms), excluded_diseases)
+    disease_result = _apply_red_flag_override(disease_result, normalized_symptoms)
 
     # Run dengue-specific model if lab values were provided
     dengue_result = None
@@ -372,15 +427,12 @@ async def predict(
     ])
 
     if has_lab_values:
-        # Use actual user demographics where available instead of hardcoded values
-        user_gender = current_user.get("gender")  # 0=female, 1=male
-        user_age = data.age or current_user.get("age") or 25
         dengue_inputs = {
             "NS1": data.ns1_result or 0,
             "IgG": data.igg_result or 0,
             "IgM": data.igm_result or 0,
-            "Age": user_age,
-            "Gender": user_gender if user_gender is not None else 1,
+            "Age": resolved_age,
+            "Gender": resolved_gender,
             "Area": 0,
             "AreaType": 0,
             "HouseType": 0,
@@ -401,21 +453,24 @@ async def predict(
         analysis_mode="predict",
         disease_prediction=disease_result,
         dengue_prediction=dengue_result,
-        extra={"age": data.age, "district": data.district, "has_lab_values": has_lab_values},
+        extra={"age": resolved_age, "district": data.district, "has_lab_values": has_lab_values},
     )
 
-    # LLM verification — cross-validate the ML predictions
-    disease_verification = await verify_disease_prediction(
+    # LLM verification — cross-validate the ML predictions in parallel
+    disease_coro = verify_disease_prediction(
         symptoms=normalized_symptoms,
         ml_prediction=disease_result,
     )
-    dengue_verification = None
     if dengue_result:
-        dengue_verification = await verify_dengue_prediction(
+        dengue_coro = verify_dengue_prediction(
             symptoms=normalized_symptoms,
             lab_values={"NS1": data.ns1_result, "IgG": data.igg_result, "IgM": data.igm_result},
             ml_prediction=dengue_result,
         )
+        disease_verification, dengue_verification = await asyncio.gather(disease_coro, dengue_coro)
+    else:
+        disease_verification = await disease_coro
+        dengue_verification = None
 
     llm_verification_bundle = {
         "disease": disease_verification,
@@ -497,13 +552,18 @@ async def predict_dengue_only(
     current_user: dict = Depends(get_current_user)
 ):
     """Dedicated dengue prediction endpoint for dengue feature page."""
+    sorted_symptoms = sorted(data.symptoms)
+    current_age = current_user.get("age")
+    resolved_age = data.age if data.age is not None else (current_age if current_age is not None else 25)
+    resolved_gender = current_user.get("gender") if current_user.get("gender") is not None else 1
     cache_payload = {
         "user_id": str(current_user["_id"]),
-        "symptoms": data.symptoms,
+        "symptoms": sorted_symptoms,
         "ns1_result": data.ns1_result,
         "igg_result": data.igg_result,
         "igm_result": data.igm_result,
-        "age": data.age,
+        "age": resolved_age,
+        "gender": resolved_gender,
         "district": data.district,
     }
     cache_key = f"predict_dengue:{hashlib.sha256(json.dumps(cache_payload, sort_keys=True).encode()).hexdigest()[:24]}"
@@ -512,13 +572,13 @@ async def predict_dengue_only(
         cached_payload = cached.get("prediction") if isinstance(cached, dict) and "prediction" in cached else cached
         context_saved, context_record_id = await _store_symptom_analysis(
             user_id=current_user["_id"],
-            symptoms=data.symptoms,
+            symptoms=sorted_symptoms,
             analysis_mode="dengue_only",
             disease_prediction=None,
             dengue_prediction=cached_payload.get("dengue_prediction"),
             extra={
                 "lab_inputs_used": cached_payload.get("lab_inputs_used"),
-                "age": data.age,
+                "age": resolved_age,
                 "district": data.district,
                 "from_cache": True,
             },
@@ -535,8 +595,8 @@ async def predict_dengue_only(
         "NS1": data.ns1_result or 0,
         "IgG": data.igg_result or 0,
         "IgM": data.igm_result or 0,
-        "Age": data.age or current_user.get("age") or 25,
-        "Gender": current_user.get("gender") if current_user.get("gender") is not None else 1,
+        "Age": resolved_age,
+        "Gender": resolved_gender,
         "Area": 0,
         "AreaType": 0,
         "HouseType": 0,
@@ -559,7 +619,7 @@ async def predict_dengue_only(
         analysis_mode="dengue_only",
         disease_prediction=None,
         dengue_prediction=dengue_result,
-        extra={"lab_inputs_used": response["lab_inputs_used"], "age": data.age, "district": data.district},
+        extra={"lab_inputs_used": response["lab_inputs_used"], "age": resolved_age, "district": data.district},
     )
     # LLM verification — cross-validate the dengue prediction
     dengue_verification = await verify_dengue_prediction(
@@ -614,7 +674,7 @@ async def get_history(
                 "predicted_disease": entry.get("predicted_disease"),
                 "triage_color": entry.get("triage_color", "green"),
                 "notes": entry.get("notes", ""),
-                "date": entry.get("created_at", entry.get("date")).isoformat() if entry.get("created_at") or entry.get("date") else None
+                "date": _safe_iso(entry.get("created_at") or entry.get("date"))
             })
 
         return {
@@ -652,7 +712,7 @@ async def get_latest(current_user: dict = Depends(get_current_user)):
         "risk_score": latest.get("risk_score", 0.0),
         "predicted_disease": latest.get("predicted_disease"),
         "triage_color": latest.get("triage_color", "green"),
-        "date": latest["date"].isoformat() if latest.get("date") else None
+        "date": _safe_iso(latest.get("date") or latest.get("created_at"))
     }
 
 

@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
-import { FiPhoneCall, FiMapPin } from 'react-icons/fi'
 import { extractErrorMessage, symptomsAPI } from '../utils/api'
+import { useAuth } from '../context/AuthContext'
 import toast from 'react-hot-toast'
-import { FiPlus, FiX, FiLoader, FiAlertTriangle, FiCheckCircle, FiActivity } from 'react-icons/fi'
+import { FiPhoneCall, FiMapPin, FiPlus, FiX, FiLoader, FiAlertTriangle, FiCheckCircle, FiActivity } from 'react-icons/fi'
 import { motion, AnimatePresence } from 'framer-motion'
 
 // Common Bangladesh-relevant symptoms
@@ -22,6 +22,7 @@ const TRIAGE_CONFIG = {
 }
 
 export default function SymptomsPage() {
+  const { user } = useAuth()
   const [selected, setSelected]   = useState([])
   const [custom, setCustom]       = useState('')
   const [severity, setSeverity]   = useState(5)
@@ -115,6 +116,10 @@ export default function SymptomsPage() {
 
   const emergencyDrugs = result?.prediction?.emergency_drug_suggestions || []
   const isEmergency = triage === 'red'
+  const districtQuery = (user?.district || '').trim()
+  const nearestHospitalUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+    districtQuery ? `emergency hospital ${districtQuery} Bangladesh` : 'emergency hospital near me Bangladesh'
+  )}`
 
   const verification = result?.llm_verification
 
@@ -131,7 +136,7 @@ export default function SymptomsPage() {
           <div className="flex flex-wrap gap-2 mb-2">
             <a href="tel:999" className="btn-outline text-xs flex items-center gap-1"><FiPhoneCall /> Call 999</a>
             <a href="tel:16263" className="btn-outline text-xs flex items-center gap-1"><FiPhoneCall /> Health Helpline</a>
-            <a href="https://goo.gl/maps/6Qw6v8v8v8v8v8v8A" target="_blank" rel="noopener noreferrer" className="btn-outline text-xs flex items-center gap-1"><FiMapPin /> Nearest Hospital</a>
+            <a href={nearestHospitalUrl} target="_blank" rel="noopener noreferrer" className="btn-outline text-xs flex items-center gap-1"><FiMapPin /> Nearest Hospital</a>
           </div>
           {emergencyDrugs.length > 0 && (
             <div className="mt-2">

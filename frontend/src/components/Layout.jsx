@@ -145,7 +145,7 @@ export default function Layout() {
             aria-label="Toggle color mode"
           >
             {isDark ? <FiSun size={16} /> : <FiMoon size={16} />}
-            {isDark ? 'Light mood' : 'Night mode'}
+            {isDark ? 'Light mode' : 'Night mode'}
           </button>
         </header>
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import toast from 'react-hot-toast'
 import {
@@ -37,6 +37,7 @@ import {
   FiHeart,
   FiCamera,
   FiExternalLink,
+  FiAlertTriangle,
 } from 'react-icons/fi'
 import { useTheme } from '../context/ThemeContext'
 import { adminAPI, extractErrorMessage } from '../utils/api'
@@ -92,7 +93,13 @@ function getInitials(name, email) {
 }
 
 function downloadCsv(filename, headers, rows) {
-  const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`
+  const esc = (v) => {
+    let s = String(v ?? '')
+    if (/^[=+\-@\t\r]/.test(s)) {
+      s = `'${s}`
+    }
+    return `"${s.replace(/"/g, '""')}"`
+  }
   const lines = [headers.map(esc).join(','), ...rows.map((r) => r.map(esc).join(','))]
   const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' })
   const url = URL.createObjectURL(blob)
@@ -151,6 +158,7 @@ export default function AdminLogsPage() {
   const [usersList, setUsersList] = useState([])
   const [usersTotal, setUsersTotal] = useState(0)
   const [userSearch, setUserSearch] = useState('')
+  const [debouncedUserSearch, setDebouncedUserSearch] = useState('')
   const [userStatusFilter, setUserStatusFilter] = useState('all')
   const [selectedUser, setSelectedUser] = useState(null)
   const [loadingDetail, setLoadingDetail] = useState(false)
@@ -169,6 +177,7 @@ export default function AdminLogsPage() {
   // Chat logs
   const [chatLogs, setChatLogs] = useState([])
   const [chatSearch, setChatSearch] = useState('')
+  const [debouncedChatSearch, setDebouncedChatSearch] = useState('')
   const [agentFilter, setAgentFilter] = useState('all')
 
   // Audit logs
@@ -183,6 +192,21 @@ export default function AdminLogsPage() {
   const [kbText, setKbText] = useState('')
   const [kbUploading, setKbUploading] = useState(false)
 
+  // Request sequencing and file input refs
+  const loadReqIdRef = useRef(0)
+  const userDetailReqIdRef = useRef(0)
+  const fileInputRef = useRef(null)
+
+  useEffect(() => {
+    const id = setTimeout(() => setDebouncedUserSearch(userSearch), 300)
+    return () => clearTimeout(id)
+  }, [userSearch])
+
+  useEffect(() => {
+    const id = setTimeout(() => setDebouncedChatSearch(chatSearch), 300)
+    return () => clearTimeout(id)
+  }, [chatSearch])
+
   useEffect(() => {
     adminAPI
       .me()
@@ -194,6 +218,7 @@ export default function AdminLogsPage() {
   useEffect(() => {
     const onKey = (e) => {
       if (e.key === 'Escape') {
+        userDetailReqIdRef.current += 1
         setSelectedUser(null)
         setConfirmDeleteUser(null)
         setLoadingDetail(false)
@@ -204,23 +229,35 @@ export default function AdminLogsPage() {
   }, [])
 
   const loadData = useCallback(async (silent = false) => {
+    const reqId = ++loadReqIdRef.current
     if (!silent) setLoading(true)
     try {
       const [ovRes, usrRes, logRes, chatRes, audRes, kbRes] = await Promise.allSettled([
         adminAPI.overview(),
-        adminAPI.users({ q: userSearch, status: userStatusFilter, limit: 100 }),
+        adminAPI.users({ q: debouncedUserSearch, status: userStatusFilter, limit: 100 }),
         adminAPI.llmLogs({ provider: providerFilter, status: statusFilter, limit: 150 }),
-        adminAPI.chatLogs({ q: chatSearch, agentMode: agentFilter, limit: 80 }),
+        adminAPI.chatLogs({ q: debouncedChatSearch, agentMode: agentFilter, limit: 80 }),
         adminAPI.auditLogs(80),
         adminAPI.knowledge(),
       ])
 
-      const unauthorized = [ovRes, usrRes, logRes, chatRes].some(
+      if (reqId !== loadReqIdRef.current) return
+
+      const allResults = [ovRes, usrRes, logRes, chatRes, audRes, kbRes]
+      const unauthorized = allResults.some(
         (r) => r.status === 'rejected' && (r.reason?.response?.status === 401 || r.reason?.response?.status === 403)
       )
       if (unauthorized) {
         navigate('/admin/login', { replace: true })
         return
+      }
+
+      const labels = ['overview', 'users', 'LLM logs', 'chat logs', 'audit logs', 'knowledge base']
+      const failed = allResults
+        .map((r, i) => (r.status === 'rejected' ? labels[i] : null))
+        .filter(Boolean)
+      if (failed.length > 0 && !silent) {
+        toast.error(`Failed to load: ${failed.join(', ')}`)
       }
 
       if (ovRes.status === 'fulfilled') setOverview(ovRes.value.data)
@@ -243,9 +280,9 @@ export default function AdminLogsPage() {
         setKbSources(kbRes.value.data?.sources || [])
       }
     } finally {
-      if (!silent) setLoading(false)
+      if (!silent && reqId === loadReqIdRef.current) setLoading(false)
     }
-  }, [userSearch, userStatusFilter, providerFilter, statusFilter, chatSearch, agentFilter, navigate])
+  }, [debouncedUserSearch, userStatusFilter, providerFilter, statusFilter, debouncedChatSearch, agentFilter, navigate])
 
   useEffect(() => {
     if (adminUser) loadData()
@@ -291,15 +328,18 @@ export default function AdminLogsPage() {
   }
 
   const handleViewUser = async (userId) => {
+    const reqId = ++userDetailReqIdRef.current
     setLoadingDetail(true)
     setSelectedUser(null)
     try {
       const res = await adminAPI.userDetail(userId)
+      if (reqId !== userDetailReqIdRef.current) return
       setSelectedUser(res.data)
     } catch (err) {
+      if (reqId !== userDetailReqIdRef.current) return
       toast.error(extractErrorMessage(err) || 'Could not load user details')
     } finally {
-      setLoadingDetail(false)
+      if (reqId === userDetailReqIdRef.current) setLoadingDetail(false)
     }
   }
 
@@ -368,17 +408,32 @@ export default function AdminLogsPage() {
     }
     setKbUploading(true)
     try {
+      const notifyKnowledgeResult = (data, actionVerb) => {
+        const count = data?.chunks_added || 0
+        const src = data?.source || kbSource || 'source'
+        const embedProvider = data?.embedding_provider || 'none'
+        if (embedProvider === 'none') {
+          toast(
+            `${actionVerb} ${count} chunks from ${src} (text-only fallback: embeddings unavailable)`,
+            { icon: <FiAlertTriangle className="text-amber-500 shrink-0" size={16} />, duration: 6000 }
+          )
+        } else {
+          toast.success(`${actionVerb} ${count} chunks from ${src} (embeddings: ${embedProvider})`)
+        }
+      }
+
       if (kbFile) {
         const res = await adminAPI.uploadKnowledge(kbFile, kbSource, kbCategory)
-        toast.success(`Indexed ${res.data?.chunks_added || 0} chunks from ${res.data?.source}`)
+        notifyKnowledgeResult(res.data, 'Indexed')
         setKbFile(null)
+        if (fileInputRef.current) fileInputRef.current.value = ''
       } else {
         const res = await adminAPI.addKnowledgeText({
           source: kbSource,
           category: kbCategory,
           content: kbText,
         })
-        toast.success(`Added ${res.data?.chunks_added || 0} chunks to ${res.data?.source}`)
+        notifyKnowledgeResult(res.data, 'Added')
         setKbText('')
       }
       setKbSource('')
@@ -1115,6 +1170,7 @@ export default function AdminLogsPage() {
                   </p>
                   <p className="text-[11px] text-theme-muted mt-0.5">Up to 15 MB · 800 chunks per upload</p>
                   <input
+                    ref={fileInputRef}
                     type="file"
                     accept=".pdf,.txt,.md"
                     onChange={(e) => setKbFile(e.target.files?.[0] || null)}
@@ -1258,7 +1314,7 @@ export default function AdminLogsPage() {
             <div className="flex items-center justify-between">
               <h3 className="font-display text-lg font-bold text-theme">User Details</h3>
               <button
-                onClick={() => { setSelectedUser(null); setLoadingDetail(false) }}
+                onClick={() => { userDetailReqIdRef.current += 1; setSelectedUser(null); setLoadingDetail(false) }}
                 className="p-1.5 rounded-lg text-theme-muted hover:text-theme"
               >
                 <FiX size={18} />

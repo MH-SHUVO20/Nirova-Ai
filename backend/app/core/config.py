@@ -95,6 +95,7 @@ class Settings(BaseSettings):
     # Dedicated Admin Panel credentials (set ONLY in EC2 ~/nirova/.env — never commit!)
     ADMIN_EMAIL: str = ""
     ADMIN_PASSWORD: str = ""
+    ADMIN_SECRET_KEY: str = ""
     ADMIN_COOKIE_NAME: str = "admin_token"
     ADMIN_TOKEN_EXPIRE_MINUTES: int = 720  # 12 hours
     ADMIN_LOGIN_LIMIT_PER_HOUR: int = 10

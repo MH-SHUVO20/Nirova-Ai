@@ -42,10 +42,12 @@ api.interceptors.response.use(
     const method = (config.method || '').toLowerCase()
 
     // Auto-retry idempotent startup requests so pages don't appear empty
-    // when backend is warming/reloading.
+    // when backend is warming/reloading. Skip ECONNABORTED retry for LLM summary.
+    const isHealthSummary = typeof config.url === 'string' && config.url.startsWith('/health/summary')
     const shouldRetry =
       method === 'get' &&
       !isAuthEndpoint(config.url) &&
+      !(isHealthSummary && error.code === 'ECONNABORTED') &&
       (error.code === 'ECONNABORTED' || !error.response || [502, 503, 504].includes(status))
 
     if (shouldRetry) {
@@ -102,9 +104,9 @@ export const authAPI = {
 }
 
 export const symptomsAPI = {
-  log:     (data) => api.post('/symptoms/log', data),
-  predict: (data) => api.post('/symptoms/predict', data),
-  predictDengue: (data) => api.post('/symptoms/predict-dengue', data),
+  log:     (data) => api.post('/symptoms/log', data, { timeout: 60000 }),
+  predict: (data) => api.post('/symptoms/predict', data, { timeout: 60000 }),
+  predictDengue: (data) => api.post('/symptoms/predict-dengue', data, { timeout: 60000 }),
   history: (limit = 30) => api.get(`/symptoms/history?limit=${limit}`),
   latest:  () => api.get('/symptoms/latest'),
   getExcludedDiseases: () => api.get('/symptoms/excluded-diseases', { silent: true }),
@@ -113,7 +115,7 @@ export const symptomsAPI = {
 }
 
 export const chatAPI = {
-  ask: (data) => api.post('/chat/ask', data),
+  ask: (data) => api.post('/chat/ask', data, { timeout: 60000 }),
   history: (limit = 10, agent_mode = 'chat') =>
     api.get(`/chat/history?limit=${limit}&agent_mode=${encodeURIComponent(agent_mode)}`),
   contextPreview: (agentMode = 'general') => api.get(
@@ -125,7 +127,7 @@ export const chatAPI = {
 export const healthAPI = {
   timeline: (days = 30) => api.get(`/health/timeline?days=${days}`),
   alerts:   () => api.get('/health/alerts'),
-  summary:  () => api.get('/health/summary'),
+  summary:  () => api.get('/health/summary', { timeout: 60000 }),
   resolveAlert: (id) => api.patch(`/health/alerts/${id}/resolve`),
 }
 

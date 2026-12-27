@@ -3,6 +3,16 @@ import toast from 'react-hot-toast'
 import { authAPI } from '../utils/api'
 
 const AuthContext = createContext(null)
+const LANGUAGE_STORAGE_KEY = 'nirova_language'
+
+function syncUserLanguage(lang) {
+  if (lang !== 'bn' && lang !== 'en') return
+  try {
+    localStorage.setItem(LANGUAGE_STORAGE_KEY, lang)
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export function AuthProvider({ children }) {
   const [user, setUser]     = useState(null)
@@ -15,6 +25,7 @@ export function AuthProvider({ children }) {
         const res = await authAPI.getMe()
         if (res.data) {
           setUser(res.data)
+          syncUserLanguage(res.data.language)
           localStorage.setItem('nirovaai_user', JSON.stringify(res.data))
         } else {
           setUser(null)
@@ -27,7 +38,11 @@ export function AuthProvider({ children }) {
           localStorage.removeItem('nirovaai_user')
         } else {
           if (savedUser) {
-            try { setUser(JSON.parse(savedUser)) }
+            try {
+              const parsed = JSON.parse(savedUser)
+              setUser(parsed)
+              syncUserLanguage(parsed?.language)
+            }
             catch { setUser(null); localStorage.removeItem('nirovaai_user') }
           } else {
             setUser(null)
@@ -42,13 +57,16 @@ export function AuthProvider({ children }) {
 
   const login = async (email, password) => {
     const res = await authAPI.login({ email, password })
-    const { user_id, name, email: userEmail, user: respUser } = res.data
+    const { user_id, name, email: userEmail, language, user: respUser } = res.data
+    const resolvedLanguage = language || respUser?.language
     const resolvedUser = {
       id: user_id || respUser?.id,
       name: name || respUser?.name,
       email: userEmail || respUser?.email,
+      ...(resolvedLanguage ? { language: resolvedLanguage } : {}),
     }
 
+    syncUserLanguage(resolvedLanguage)
     localStorage.setItem('nirovaai_user', JSON.stringify(resolvedUser))
     setUser(resolvedUser)
     return res.data
@@ -56,9 +74,16 @@ export function AuthProvider({ children }) {
 
   const register = async (formData) => {
     const res = await authAPI.register(formData)
-    const { user_id, name, email } = res.data
+    const { user_id, name, email, language } = res.data
+    const resolvedLanguage = language || formData?.language
 
-    const userData = { id: user_id, name, email }
+    const userData = {
+      id: user_id,
+      name,
+      email,
+      ...(resolvedLanguage ? { language: resolvedLanguage } : {}),
+    }
+    syncUserLanguage(resolvedLanguage)
     localStorage.setItem('nirovaai_user', JSON.stringify(userData))
     setUser(userData)
     return res.data

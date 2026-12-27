@@ -5,7 +5,7 @@ Aggregate user health data into daily, weekly, and monthly timelines
 for trend analysis and longitudinal health tracking.
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from bson import ObjectId
 from app.core.database import (
     symptom_logs,
@@ -16,6 +16,26 @@ import logging
 log = logging.getLogger(__name__)
 
 
+def _parse_entry_dt(record: dict) -> datetime:
+    """Safely extract a timezone-aware UTC datetime from 'date' or legacy 'created_at'."""
+    raw = record.get("date") or record.get("created_at")
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+    if isinstance(raw, str):
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return datetime.now(timezone.utc)
+
+
+def _to_iso(dt: datetime) -> str:
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+
 async def aggregate_user_health(user_id: ObjectId, lookback_days: int = 90):
     """
     Aggregate user symptom data into health timeline for trend analysis.
@@ -23,18 +43,22 @@ async def aggregate_user_health(user_id: ObjectId, lookback_days: int = 90):
     """
     try:
         # Calculate date range
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         start_date = now - timedelta(days=lookback_days)
         
-        # Get all symptom logs in period
+        # Get all symptom logs in period (supports 'date' and legacy 'created_at')
         symptom_cursor = symptom_logs().find({
             "user_id": user_id,
-            "created_at": {"$gte": start_date, "$lte": now}
-        }).sort("created_at", 1)
+            "$or": [
+                {"date": {"$gte": start_date, "$lte": now}},
+                {"created_at": {"$gte": start_date, "$lte": now}},
+            ],
+        }).sort("date", 1)
         
         symptom_records = []
         async for log_entry in symptom_cursor:
             symptom_records.append(log_entry)
+        symptom_records.sort(key=_parse_entry_dt)
         
         if not symptom_records:
             log.debug(f"No symptom data for user {user_id} in last {lookback_days} days")
@@ -67,7 +91,7 @@ async def aggregate_user_health(user_id: ObjectId, lookback_days: int = 90):
                         "predominant_symptoms": _get_top_symptoms(symptom_records, top_n=5),
                     },
                     "trends": trends,
-                    "last_updated": datetime.utcnow(),
+                    "last_updated": datetime.now(timezone.utc),
                 }
             },
             upsert=True
@@ -91,7 +115,7 @@ def _group_by_week(records: list) -> dict:
     """Group symptom records by week"""
     weekly = {}
     for record in records:
-        week_key = _get_week_key(record.get("created_at", datetime.utcnow()))
+        week_key = _get_week_key(_parse_entry_dt(record))
         if week_key not in weekly:
             weekly[week_key] = []
         weekly[week_key].append(record)
@@ -179,25 +203,34 @@ async def get_user_health_timeline(
         }
         lookback_days = lookback_map.get(period, 30)
         
-        # Get raw data
-        start_date = datetime.utcnow() - timedelta(days=lookback_days)
+        # Get raw data (supports 'date' and legacy 'created_at')
+        start_date = datetime.now(timezone.utc) - timedelta(days=lookback_days)
         
         symptom_cursor = symptom_logs().find({
             "user_id": user_id,
-            "created_at": {"$gte": start_date}
-        }).sort("created_at", -1)
+            "$or": [
+                {"date": {"$gte": start_date}},
+                {"created_at": {"$gte": start_date}},
+            ],
+        }).sort("date", -1)
         
-        records = []
+        raw_records = []
         async for record in symptom_cursor:
-            records.append({
-                "date": record.get("created_at").isoformat(),
+            raw_records.append(record)
+        raw_records.sort(key=_parse_entry_dt, reverse=True)
+
+        records = [
+            {
+                "date": _to_iso(_parse_entry_dt(record)),
                 "symptoms": record.get("symptoms", []),
                 "severity": record.get("severity", 5),
                 "risk_score": record.get("risk_score", 0),
-            })
+            }
+            for record in raw_records
+        ]
         
         # Aggregate
-        weekly = _group_by_week(records)
+        weekly = _group_by_week(raw_records)
         trends = _calculate_trends(weekly)
         
         return {

@@ -58,7 +58,7 @@ export default function ChatPage() {
 
   useEffect(() => {
     chatAPI.history(1, 'chat').then((res) => {
-      const latestSession = res.data[0]
+      const latestSession = res.data?.sessions?.[0]
       if (latestSession && latestSession.messages?.length > 0) {
         setSessionId(latestSession.session_id)
         setMessages([
@@ -179,8 +179,13 @@ export default function ChatPage() {
 
   const fallbackToRest = async (message) => {
     try {
-      const { chatAPI } = await import('../utils/api')
-      const res = await chatAPI.ask({ message, session_id: sessionId, agent_mode: 'chat', client_context: clientContext })
+      const res = await chatAPI.ask({
+        message,
+        session_id: sessionId,
+        agent_mode: 'chat',
+        client_context: clientContext,
+        language: language === 'bn' ? 'bn' : 'en',
+      })
       setMessages(prev => {
         const updated = [...prev]
         updated[updated.length - 1] = {
@@ -208,7 +213,7 @@ export default function ChatPage() {
   }
 
   return (
-    <div className="flex flex-col h-[calc(100vh-8rem)] animate-fade-in">
+    <div className="flex flex-col h-[calc(100dvh-8rem)] animate-fade-in">
       {/* Header */}
       <div className="mb-4 flex items-start justify-between">
         <div className="flex-1">

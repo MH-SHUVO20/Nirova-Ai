@@ -10,9 +10,12 @@ Isolated from patient authentication:
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 import hmac
 import logging
+import re
+import time
 import uuid
 
 from bson import ObjectId
@@ -48,6 +51,92 @@ log = logging.getLogger(__name__)
 router = APIRouter(prefix="/admin", tags=["Admin"])
 ADMIN_JWT_AUDIENCE = "nirovaai-admin"
 RATE_LIMIT_WINDOW_SECONDS = 3600
+ADMIN_LOCKOUT_MAX_FAILURES = 5
+ADMIN_LOCKOUT_SECONDS = 900  # 15 minutes
+MAX_KNOWLEDGE_UPLOAD_BYTES = 15 * 1024 * 1024
+MAX_KNOWLEDGE_PDF_PAGES = 150
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
+_local_admin_failures: dict[str, dict] = {}
+
+
+def _admin_signing_key() -> str:
+    return settings.ADMIN_SECRET_KEY or settings.SECRET_KEY
+
+
+async def _is_admin_locked(email: str) -> bool:
+    key = f"admin:lock:{email[:120]}"
+    if redis_mod._redis is not None:
+        try:
+            return bool(await redis_mod._redis.get(key))
+        except Exception as exc:
+            log.warning(f"Redis admin lockout check failed: {exc}")
+    entry = _local_admin_failures.get(key)
+    if not entry:
+        return False
+    if entry.get("locked_until", 0.0) > time.time():
+        return True
+    if entry.get("expires_at", 0.0) <= time.time():
+        _local_admin_failures.pop(key, None)
+    return False
+
+
+async def _record_admin_failure(email: str) -> bool:
+    """Increment failed login counter; returns True if account is now locked."""
+    fail_key = f"admin:fail:{email[:120]}"
+    lock_key = f"admin:lock:{email[:120]}"
+    if redis_mod._redis is not None:
+        try:
+            pipe = redis_mod._redis.pipeline()
+            pipe.incr(fail_key)
+            pipe.expire(fail_key, ADMIN_LOCKOUT_SECONDS)
+            results = await pipe.execute()
+            count = int(results[0]) if results else 1
+            if count >= ADMIN_LOCKOUT_MAX_FAILURES:
+                await redis_mod._redis.setex(lock_key, ADMIN_LOCKOUT_SECONDS, "1")
+                return True
+            return False
+        except Exception as exc:
+            log.warning(f"Redis admin failure counter failed: {exc}")
+
+    now = time.time()
+    configured_email = (settings.ADMIN_EMAIL or "").strip().lower()
+    # Only track the real configured admin email in fallback mode so random-email spraying cannot evict its lockout
+    if not configured_email or email != configured_email:
+        return False
+
+    entry = _local_admin_failures.get(lock_key)
+    if not entry or entry.get("expires_at", 0.0) <= now:
+        entry = {"count": 1, "expires_at": now + ADMIN_LOCKOUT_SECONDS, "locked_until": 0.0}
+        _local_admin_failures[lock_key] = entry
+        return False
+
+    entry["count"] = int(entry.get("count", 0)) + 1
+    if entry["count"] >= ADMIN_LOCKOUT_MAX_FAILURES:
+        entry["locked_until"] = now + ADMIN_LOCKOUT_SECONDS
+        entry["expires_at"] = entry["locked_until"]
+        return True
+    return False
+
+
+async def _clear_admin_failures(email: str) -> None:
+    fail_key = f"admin:fail:{email[:120]}"
+    lock_key = f"admin:lock:{email[:120]}"
+    _local_admin_failures.pop(lock_key, None)
+    if redis_mod._redis is not None:
+        try:
+            await redis_mod._redis.delete(fail_key, lock_key)
+        except Exception as exc:
+            log.warning(f"Redis admin failure reset failed: {exc}")
+
+
+def _extract_pdf_text(raw_bytes: bytes, max_pages: int) -> str:
+    import fitz
+    doc = fitz.open(stream=raw_bytes, filetype="pdf")
+    try:
+        limit = min(len(doc), max_pages)
+        return "\n\n".join(doc[i].get_text("text") for i in range(limit))
+    finally:
+        doc.close()
 
 
 class AdminLoginRequest(BaseModel):
@@ -86,14 +175,14 @@ def _create_admin_token(email: str) -> str:
         "exp": expire,
         "jti": str(uuid.uuid4()),
     }
-    return jwt.encode(payload, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+    return jwt.encode(payload, _admin_signing_key(), algorithm=settings.ALGORITHM)
 
 
 def _decode_admin_token(token: str) -> dict:
     try:
         payload = jwt.decode(
             token,
-            settings.SECRET_KEY,
+            _admin_signing_key(),
             algorithms=[settings.ALGORITHM],
             audience=ADMIN_JWT_AUDIENCE,
         )
@@ -124,6 +213,16 @@ async def require_admin(request: Request) -> dict:
         )
 
     payload = _decode_admin_token(token)
+    configured_email = (settings.ADMIN_EMAIL or "").strip().lower()
+    token_sub = str(payload.get("sub") or "").strip().lower()
+    if not configured_email or not hmac.compare_digest(
+        token_sub.encode("utf-8"), configured_email.encode("utf-8")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Admin session invalid or expired.",
+        )
+
     token_jti = payload.get("jti")
     if token_jti and await is_token_blacklisted(token_jti):
         raise HTTPException(
@@ -131,7 +230,7 @@ async def require_admin(request: Request) -> dict:
             detail="Admin session has been revoked. Please sign in again.",
         )
 
-    return {"email": payload.get("sub"), "role": "admin", "jti": token_jti}
+    return {"email": token_sub, "role": "admin", "jti": token_jti}
 
 
 def _iso(value) -> str | None:
@@ -160,8 +259,8 @@ async def _record_audit(admin_email: str, action: str, target: str = "", details
             "details": details[:300],
             "created_at": datetime.now(timezone.utc),
         })
-    except Exception:
-        pass
+    except Exception as exc:
+        log.warning(f"Failed to record admin audit log ({action}): {exc}")
 
 
 # ── Auth Endpoints ────────────────────────────────────────────
@@ -189,13 +288,31 @@ async def admin_login(data: AdminLoginRequest, request: Request):
         )
 
     supplied_email = data.email.strip().lower()
-    email_ok = hmac.compare_digest(supplied_email, configured_email)
-    password_ok = hmac.compare_digest(data.password, configured_password)
+    if await _is_admin_locked(supplied_email):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Admin account temporarily locked due to repeated failed attempts. Try again in 15 minutes.",
+        )
+
+    email_ok = hmac.compare_digest(
+        supplied_email.encode("utf-8"), configured_email.encode("utf-8")
+    )
+    password_ok = hmac.compare_digest(
+        data.password.encode("utf-8"), configured_password.encode("utf-8")
+    )
     if not (email_ok and password_ok):
+        locked = await _record_admin_failure(supplied_email)
+        if locked:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many failed admin login attempts. Account locked for 15 minutes.",
+            )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid admin email or password.",
         )
+
+    await _clear_admin_failures(supplied_email)
 
     token = _create_admin_token(configured_email)
     await _record_audit(configured_email, "admin_login", ip_key, "Signed in to Admin Console")
@@ -357,12 +474,13 @@ async def admin_list_users(
     elif status_filter == "active":
         query["is_disabled"] = {"$ne": True}
 
-    needle = (q or "").strip()
+    needle = (q or "").strip()[:80]
     if needle:
+        safe_needle = re.escape(needle)
         query["$or"] = [
-            {"email": {"$regex": needle, "$options": "i"}},
-            {"name": {"$regex": needle, "$options": "i"}},
-            {"district": {"$regex": needle, "$options": "i"}},
+            {"email": {"$regex": safe_needle, "$options": "i"}},
+            {"name": {"$regex": safe_needle, "$options": "i"}},
+            {"district": {"$regex": safe_needle, "$options": "i"}},
         ]
 
     projection = {
@@ -376,14 +494,22 @@ async def admin_list_users(
     total = await users().count_documents(query)
     raw_users = [doc async for doc in users().find(query, projection).sort("created_at", -1).skip(skip).limit(limit)]
 
-    # Aggregate counts per user_id in a single round-trip per collection
+    page_oids = [u["_id"] for u in raw_users]
+    page_ids_match = page_oids + [str(oid) for oid in page_oids]
+
+    # Aggregate counts only for users on the current page
     async def _counts_by_user(col):
         out: dict[str, int] = {}
+        if not page_oids:
+            return out
         try:
-            async for row in col.aggregate([{"$group": {"_id": "$user_id", "n": {"$sum": 1}}}]):
+            async for row in col.aggregate([
+                {"$match": {"user_id": {"$in": page_ids_match}}},
+                {"$group": {"_id": "$user_id", "n": {"$sum": 1}}},
+            ]):
                 out[str(row["_id"])] = int(row["n"])
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning(f"Admin user count aggregation failed: {exc}")
         return out
 
     sym_counts = await _counts_by_user(symptom_logs())
@@ -420,6 +546,8 @@ async def admin_get_user(user_id: str, _: dict = Depends(require_admin)):
             "hashed_password": 0,
             "password_reset_otp_hash": 0,
             "password_reset_token_hash": 0,
+            "password_reset_expires_at": 0,
+            "password_reset_attempts": 0,
         },
     )
     if not user:
@@ -427,12 +555,12 @@ async def admin_get_user(user_id: str, _: dict = Depends(require_admin)):
 
     uid_filter = {"$in": [oid, user_id]}
     recent_symptoms = []
-    async for doc in symptom_logs().find({"user_id": uid_filter}).sort("created_at", -1).limit(5):
+    async for doc in symptom_logs().find({"user_id": uid_filter}).sort("date", -1).limit(5):
         recent_symptoms.append({
             "id": str(doc["_id"]),
             "symptoms": doc.get("symptoms") or [],
             "predicted_disease": doc.get("predicted_disease") or doc.get("prediction") or "",
-            "created_at": _iso(doc.get("created_at") or doc.get("date")),
+            "created_at": _iso(doc.get("date") or doc.get("created_at")),
         })
 
     recent_chats = []
@@ -603,12 +731,30 @@ async def admin_chat_logs(
         cursor = chat_sessions().find(query).sort("updated_at", -1).limit(limit)
         raw_docs = [doc async for doc in cursor]
 
+        page_user_oids: list[ObjectId] = []
+        seen_oids: set[str] = set()
+        for doc in raw_docs:
+            raw_uid = doc.get("user_id")
+            if isinstance(raw_uid, ObjectId):
+                uid_str = str(raw_uid)
+                if uid_str not in seen_oids:
+                    seen_oids.add(uid_str)
+                    page_user_oids.append(raw_uid)
+            elif isinstance(raw_uid, str) and raw_uid not in seen_oids:
+                try:
+                    parsed = ObjectId(raw_uid)
+                    seen_oids.add(str(parsed))
+                    page_user_oids.append(parsed)
+                except (InvalidId, TypeError):
+                    pass
+
         user_emails: dict[str, str] = {}
-        try:
-            async for u in users().find({}, {"email": 1}):
-                user_emails[str(u["_id"])] = u.get("email", "")
-        except Exception:
-            pass
+        if page_user_oids:
+            try:
+                async for u in users().find({"_id": {"$in": page_user_oids}}, {"email": 1}):
+                    user_emails[str(u["_id"])] = u.get("email", "")
+            except Exception as exc:
+                log.warning(f"Admin chat log user email lookup failed: {exc}")
 
         needle = (q or "").strip().lower()
         for doc in raw_docs:
@@ -757,18 +903,27 @@ async def admin_upload_knowledge(
     if not lower_name.endswith((".pdf", ".txt", ".md")):
         raise HTTPException(status_code=400, detail="Only .pdf, .txt, and .md files are supported.")
 
-    raw_bytes = await file.read()
-    if len(raw_bytes) > 15 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="File too large (max 15 MB).")
+    chunks_buf = bytearray()
+    while True:
+        chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        chunks_buf.extend(chunk)
+        if len(chunks_buf) > MAX_KNOWLEDGE_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="File too large (max 15 MB).",
+            )
+    raw_bytes = bytes(chunks_buf)
 
     extracted_text = ""
     if lower_name.endswith(".pdf"):
+        if not raw_bytes.startswith(b"%PDF-"):
+            raise HTTPException(status_code=400, detail="Invalid PDF file header.")
         try:
-            import fitz
-            doc = fitz.open(stream=raw_bytes, filetype="pdf")
-            pages = [page.get_text("text") for page in doc]
-            doc.close()
-            extracted_text = "\n\n".join(pages)
+            extracted_text = await asyncio.to_thread(
+                _extract_pdf_text, raw_bytes, MAX_KNOWLEDGE_PDF_PAGES
+            )
         except Exception as exc:
             log.warning(f"PDF text extraction failed: {exc}")
             raise HTTPException(status_code=400, detail="Could not read text from this PDF.")

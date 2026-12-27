@@ -1,27 +1,45 @@
 
 import React, { useEffect, useState } from 'react'
 import { getCurrentPosition, fetchNearbyHospitals } from '../utils/location'
+import { useAuth } from '../context/AuthContext'
 
 const FALLBACK_HOSPITALS = [
   {
     name: 'Dhaka Medical College Hospital',
     address: 'Secretariat Road, Dhaka 1000',
-    map: 'https://goo.gl/maps/6Qw6v8v8v8v8v8v8A',
+    map: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent('Dhaka Medical College Hospital Secretariat Road Dhaka Bangladesh')}`,
   },
   {
     name: 'BSMMU (PG Hospital)',
     address: 'Shahbag, Dhaka 1000',
-    map: 'https://goo.gl/maps/8v8v8v8v8v8v8v8v8',
+    map: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent('BSMMU PG Hospital Shahbag Dhaka Bangladesh')}`,
   },
 ]
 
+function buildFallbackHospitals(district) {
+  const cleanDistrict = String(district || '').trim()
+  if (cleanDistrict && cleanDistrict.toLowerCase() !== 'dhaka') {
+    return [
+      {
+        name: `Emergency Hospitals in ${cleanDistrict}`,
+        address: `Search nearby emergency care in ${cleanDistrict}, Bangladesh`,
+        map: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`emergency hospital ${cleanDistrict} Bangladesh`)}`,
+      },
+      ...FALLBACK_HOSPITALS,
+    ]
+  }
+  return FALLBACK_HOSPITALS
+}
+
 export default function EmergencyHospitals() {
+  const { user } = useAuth()
   const [hospitals, setHospitals] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
   const [usedFallback, setUsedFallback] = useState(false)
 
   useEffect(() => {
+    const fallbacks = buildFallbackHospitals(user?.district)
     getCurrentPosition()
       .then(({ lat, lon }) => fetchNearbyHospitals({ lat, lon }))
       .then((results) => {
@@ -40,19 +58,19 @@ export default function EmergencyHospitals() {
           })
           .filter(Boolean)
 
-        setHospitals(mapped.length > 0 ? mapped : FALLBACK_HOSPITALS)
+        setHospitals(mapped.length > 0 ? mapped : fallbacks)
         if (mapped.length === 0) {
           setUsedFallback(true)
         }
         setLoading(false)
       })
       .catch(() => {
-        setHospitals(FALLBACK_HOSPITALS)
+        setHospitals(fallbacks)
         setUsedFallback(true)
         setLoading(false)
-        setError('Could not get your location. Showing default hospitals.')
+        setError('Could not get your location. Showing emergency hospital search links.')
       })
-  }, [])
+  }, [user?.district])
 
   return (
     <div className="card mt-6 border border-blue-500/20 bg-blue-500/5">
@@ -76,6 +94,9 @@ export default function EmergencyHospitals() {
       )}
       {error && (
         <div className="text-red-400 text-xs mt-2">{error}</div>
+      )}
+      {usedFallback && !error && (
+        <div className="text-theme-muted text-xs mt-2">Showing default emergency hospital search links.</div>
       )}
       <p className="text-theme-muted text-xs mt-3">For more, search "hospital" in Google Maps or call 999 for ambulance.</p>
     </div>

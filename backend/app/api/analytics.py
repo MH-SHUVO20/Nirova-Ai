@@ -2,7 +2,7 @@
 Analytics API endpoints for health insights dashboard
 """
 from fastapi import APIRouter, Depends, Query
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 
 from app.core.auth import get_current_user
@@ -16,18 +16,21 @@ log = logging.getLogger(__name__)
 router = APIRouter(prefix="/analytics", tags=["analytics"])
 
 
-async def fetch_user_health_data(db, user_id: str, days: int):
+async def fetch_user_health_data(db, user_id, days: int):
     """Fetch user's health data from database"""
-    cutoff_date = datetime.utcnow() - timedelta(days=days)
+    cutoff_date = datetime.now(timezone.utc) - timedelta(days=days)
     
-    # Fetch symptom logs
+    # Fetch symptom logs (supports 'date' and legacy 'created_at')
     symptom_logs = await db["symptom_logs"].find(
         {
             "user_id": user_id,
-            "created_at": {"$gte": cutoff_date}
+            "$or": [
+                {"date": {"$gte": cutoff_date}},
+                {"created_at": {"$gte": cutoff_date}},
+            ],
         },
         {"_id": 0}
-    ).to_list(length=None)
+    ).to_list(length=500)
     
     # Fetch diagnoses/predictions
     diagnoses = await db["health_timeline"].find(
@@ -36,13 +39,13 @@ async def fetch_user_health_data(db, user_id: str, days: int):
             "created_at": {"$gte": cutoff_date}
         },
         {"_id": 0}
-    ).to_list(length=None)
+    ).to_list(length=500)
     
     # Fetch medications (if stored)
     medications = await db["medications"].find(
         {"user_id": user_id},
         {"_id": 0}
-    ).to_list(length=None)
+    ).to_list(length=500)
     
     return symptom_logs, diagnoses, medications
 
@@ -73,7 +76,7 @@ async def get_health_metrics(
         return {
             "status": "insufficient_data",
             "message": f"No health records in last {days} days",
-            "user_id": user_id,
+            "user_id": str(user_id),
             "period_days": days
         }
     
@@ -85,13 +88,14 @@ async def get_health_metrics(
     
     log.info(f"Calculated health metrics for user {user_id}")
     
+    now = datetime.now(timezone.utc)
     return {
-        "user_id": user_id,
+        "user_id": str(user_id),
         "period_days": days,
-        "period_start": datetime.utcnow() - timedelta(days=days),
-        "period_end": datetime.utcnow(),
+        "period_start": now - timedelta(days=days),
+        "period_end": now,
         "metrics": metrics,
-        "generated_at": datetime.utcnow()
+        "generated_at": now
     }
 
 
@@ -116,7 +120,7 @@ async def get_health_score(
     
     if not symptom_logs:
         return {
-            "user_id": user_id,
+            "user_id": str(user_id),
             "health_score": 85,  # Good baseline for no symptoms
             "risk_level": "low",
             "message": "No recent health concerns recorded"
@@ -139,12 +143,12 @@ async def get_health_score(
     log.info(f"Calculated health score for user {user_id}: {health_score}")
     
     return {
-        "user_id": user_id,
+        "user_id": str(user_id),
         "health_score": health_score,
         "risk_level": risk_profile.severity,
         "risk_score": risk_profile.score,
         "recommendation": risk_profile.recommendation,
-        "generated_at": datetime.utcnow()
+        "generated_at": datetime.now(timezone.utc)
     }
 
 
@@ -170,7 +174,7 @@ async def get_risk_assessment(
     
     if not symptom_logs:
         return {
-            "user_id": user_id,
+            "user_id": str(user_id),
             "risk_level": "low",
             "risk_score": 15,
             "contributing_factors": [],
@@ -226,14 +230,14 @@ async def get_risk_assessment(
     log.info(f"Generated risk assessment for user {user_id}: {risk_profile.severity}")
     
     return {
-        "user_id": user_id,
+        "user_id": str(user_id),
         "risk_level": risk_profile.severity,
         "risk_score": risk_profile.score,
         "recommendation": risk_profile.recommendation,
         "general_recommendations": recommendations,
         "urgent_actions": urgent_actions if urgent_actions else None,
         "professional_consultation_needed": risk_profile.severity in [HealthRiskLevel.HIGH, HealthRiskLevel.CRITICAL],
-        "generated_at": datetime.utcnow()
+        "generated_at": datetime.now(timezone.utc)
     }
 
 
@@ -259,7 +263,7 @@ async def get_trend_analysis(
     
     if not symptom_logs:
         return {
-            "user_id": user_id,
+            "user_id": str(user_id),
             "status": "insufficient_data",
             "message": f"No symptom data in last {days} days"
         }
@@ -288,11 +292,12 @@ async def get_trend_analysis(
     
     log.info(f"Generated trend analysis for user {user_id}")
     
+    now = datetime.now(timezone.utc)
     return {
-        "user_id": user_id,
+        "user_id": str(user_id),
         "period_days": days,
-        "period_start": datetime.utcnow() - timedelta(days=days),
-        "period_end": datetime.utcnow(),
+        "period_start": now - timedelta(days=days),
+        "period_end": now,
         "total_symptoms_logged": metrics["total_symptoms_logged"],
         "top_symptoms": top_symptoms,
         "overall_trend": severity.get("severity_trend", "unknown"),
@@ -304,7 +309,7 @@ async def get_trend_analysis(
             "hours_by_frequency": temporal.get("hour_of_day", {}),
             "seasonal_distribution": temporal.get("seasonal", {})
         },
-        "generated_at": datetime.utcnow()
+        "generated_at": now
     }
 
 
@@ -331,7 +336,7 @@ async def get_personalized_insights(
     
     if not symptom_logs:
         return {
-            "user_id": user_id,
+            "user_id": str(user_id),
             "insights": [],
             "message": "Not enough data to generate insights"
         }
@@ -349,7 +354,7 @@ async def get_personalized_insights(
     risk_profile = health_analytics.calculate_health_risk_score(metrics, age, medical_history)
     
     insights = await health_analytics.generate_personalized_insights(
-        user_id=user_id,
+        user_id=str(user_id),
         metrics=metrics,
         risk_profile=risk_profile,
         language=language
@@ -358,7 +363,7 @@ async def get_personalized_insights(
     log.info(f"Generated {len(insights)} personalized insights for user {user_id}")
     
     return {
-        "user_id": user_id,
+        "user_id": str(user_id),
         "num_insights": len(insights),
         "insights": [
             {
@@ -373,7 +378,7 @@ async def get_personalized_insights(
             for insight in insights
         ],
         "language": language,
-        "generated_at": datetime.utcnow()
+        "generated_at": datetime.now(timezone.utc)
     }
 
 
@@ -399,7 +404,7 @@ async def get_health_insights_dashboard(
     
     if not symptom_logs:
         return {
-            "user_id": user_id,
+            "user_id": str(user_id),
             "status": "insufficient_data",
             "health_score": None,
             "message": f"No health data in last {days} days. Start tracking symptoms to get insights."
@@ -419,18 +424,19 @@ async def get_health_insights_dashboard(
     risk_profile = health_analytics.calculate_health_risk_score(metrics, age, medical_history)
     health_score = health_analytics.calculate_health_score(metrics, risk_profile)
     insights = await health_analytics.generate_personalized_insights(
-        user_id, metrics, risk_profile, language
+        str(user_id), metrics, risk_profile, language
     )
     
     # Format response
     log.info(f"Generated complete health dashboard for user {user_id}")
     
+    now = datetime.now(timezone.utc)
     return {
-        "user_id": user_id,
-        "generated_at": datetime.utcnow(),
+        "user_id": str(user_id),
+        "generated_at": now,
         "period": {
-            "start": (datetime.utcnow() - timedelta(days=days)).isoformat(),
-            "end": datetime.utcnow().isoformat(),
+            "start": (now - timedelta(days=days)).isoformat(),
+            "end": now.isoformat(),
             "days": days
         },
         "health_score": health_score,
@@ -485,6 +491,6 @@ async def analytics_health_check() -> dict:
             "personalized_insights",
             "health_score_calculation"
         ],
-        "timestamp": datetime.utcnow(),
+        "timestamp": datetime.now(timezone.utc),
         "message": "Analytics engine ready for health insights"
     }

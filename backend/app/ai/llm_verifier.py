@@ -15,17 +15,94 @@ layer of safety before patients act on AI-generated guidance.
 
 import json
 import logging
-from typing import List
+import re
+from typing import Any, List
 
 from app.ai.llm_router import get_llm_response
 
 log = logging.getLogger(__name__)
+
+_AGREEMENT_VALUES = frozenset({"agree", "partially_agree", "disagree"})
+_CONFIDENCE_VALUES = frozenset({"appropriate", "too_high", "too_low"})
+_DENGUE_HINT_VALUES = frozenset({"primary", "secondary", "uncertain"})
+
+_HIGH_RISK_CONDITION_KEYWORDS = (
+    "heart attack",
+    "myocardial",
+    "stroke",
+    "brain hemorrhage",
+    "paralysis",
+    "sepsis",
+    "meningitis",
+    "pulmonary embolism",
+    "anaphylaxis",
+    "preeclampsia",
+    "eclampsia",
+    "ectopic",
+    "hemorrhagic",
+    "dengue shock",
+    "dengue",
+    "severe pneumonia",
+    "poison",
+    "overdose",
+    "kidney failure",
+    "acute abdomen",
+)
+
+
+def _language_rule(language: str) -> str:
+    lang = (language or "en").strip().lower()
+    if lang in {"bn", "bangla", "bengali"}:
+        return "Bangla (Bengali script only)"
+    return "simple English"
+
+
+def _parse_strict_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "1", "yes"}:
+            return True
+        if lowered in {"false", "0", "no", ""}:
+            return False
+    return default
+
+
+def _parse_enum(value: Any, allowed: frozenset[str], default: str) -> str:
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in allowed:
+            return lowered
+    return default
+
+
+def _parse_str_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(item).strip() for item in value if isinstance(item, (str, int, float)) and str(item).strip()]
+
+
+def _is_high_risk_ml_prediction(ml_prediction: dict) -> bool:
+    label = str(
+        ml_prediction.get("predicted_disease")
+        or ml_prediction.get("result")
+        or ""
+    ).strip().lower()
+    if not label:
+        return False
+    if ml_prediction.get("is_dengue_positive") is True:
+        return True
+    return any(kw in label for kw in _HIGH_RISK_CONDITION_KEYWORDS)
 
 
 async def verify_disease_prediction(
     *,
     symptoms: List[str],
     ml_prediction: dict,
+    language: str = "en",
 ) -> dict:
     """
     Verify a disease prediction from the ML model using an LLM.
@@ -33,6 +110,7 @@ async def verify_disease_prediction(
     Args:
         symptoms: List of symptom strings the user reported
         ml_prediction: Raw output from predict_disease()
+        language: Output language code ("en" or "bn")
 
     Returns:
         Verification result with agreement level and justification
@@ -40,6 +118,7 @@ async def verify_disease_prediction(
     predicted_disease = ml_prediction.get("predicted_disease", "Unknown")
     confidence = ml_prediction.get("confidence", 0.0)
     top3 = ml_prediction.get("top3_predictions", [])
+    lang_text = _language_rule(language)
 
     top3_text = ", ".join(
         f"{p.get('disease', '?')} ({round(p.get('probability', 0) * 100)}%)"
@@ -58,15 +137,16 @@ async def verify_disease_prediction(
                 "2. Be conservative — if unsure, recommend doctor consultation\n"
                 "3. Consider Bangladesh-specific diseases (dengue, typhoid, TB, malaria)\n"
                 "4. Flag any emergency symptoms the ML model may have missed\n"
-                "5. Respond ONLY with valid JSON, no other text\n\n"
+                "5. Do not recommend specific antibiotic, steroid, or NSAID/aspirin doses\n"
+                "6. Respond ONLY with valid JSON, no other text\n\n"
                 "Response format:\n"
                 "{\n"
                 '  "agreement": "agree" | "partially_agree" | "disagree",\n'
-                '  "justification": "brief explanation in simple English (2-3 sentences)",\n'
+                f'  "justification": "brief explanation in {lang_text} (2-3 sentences)",\n'
                 '  "confidence_assessment": "appropriate" | "too_high" | "too_low",\n'
                 '  "safety_flags": ["list of any safety concerns"],\n'
                 '  "additional_diseases_to_consider": ["other diseases to rule out"],\n'
-                '  "recommended_action": "specific next step for the patient",\n'
+                f'  "recommended_action": "specific next step for the patient in {lang_text}",\n'
                 '  "emergency_warning": true | false\n'
                 "}"
             ),
@@ -84,7 +164,7 @@ async def verify_disease_prediction(
     ]
 
     try:
-        response = await get_llm_response(prompt)
+        response = await get_llm_response(prompt, task="verify")
         verification = _parse_verification_response(response)
         verification["verified"] = True
         verification["verifier"] = "LLM"
@@ -99,6 +179,7 @@ async def verify_dengue_prediction(
     symptoms: List[str],
     lab_values: dict,
     ml_prediction: dict,
+    language: str = "en",
 ) -> dict:
     """
     Verify a dengue prediction from the ML model using an LLM.
@@ -107,6 +188,7 @@ async def verify_dengue_prediction(
         symptoms: List of symptom strings (for context)
         lab_values: Dict with NS1, IgG, IgM values
         ml_prediction: Raw output from predict_dengue()
+        language: Output language code ("en" or "bn")
 
     Returns:
         Verification result with agreement level and justification
@@ -114,6 +196,7 @@ async def verify_dengue_prediction(
     result_label = ml_prediction.get("result", "Unknown")
     probability = ml_prediction.get("probability", 0.0)
     is_positive = ml_prediction.get("is_dengue_positive", False)
+    lang_text = _language_rule(language)
 
     lab_text = ", ".join(
         f"{k}={'Positive' if v else 'Negative'}"
@@ -136,7 +219,8 @@ async def verify_dengue_prediction(
                 "- IgG indicates past infection or secondary dengue\n"
                 "- NS1+ alone is strong evidence for dengue\n"
                 "- IgM+ with symptoms is moderate evidence\n"
-                "- IgG+ alone may be past infection\n\n"
+                "- IgG+ alone may be past infection\n"
+                "- Aspirin and NSAIDs MUST be avoided in suspected dengue due to bleeding risk\n\n"
                 "Rules:\n"
                 "1. Evaluate if lab values support the ML prediction\n"
                 "2. Consider the symptoms alongside lab values\n"
@@ -145,11 +229,11 @@ async def verify_dengue_prediction(
                 "Response format:\n"
                 "{\n"
                 '  "agreement": "agree" | "partially_agree" | "disagree",\n'
-                '  "justification": "brief explanation (2-3 sentences)",\n'
+                f'  "justification": "brief explanation in {lang_text} (2-3 sentences)",\n'
                 '  "confidence_assessment": "appropriate" | "too_high" | "too_low",\n'
                 '  "safety_flags": ["list of safety concerns"],\n'
                 '  "dengue_type_hint": "primary" | "secondary" | "uncertain",\n'
-                '  "recommended_action": "specific next step",\n'
+                f'  "recommended_action": "specific next step in {lang_text}",\n'
                 '  "emergency_warning": true | false\n'
                 "}"
             ),
@@ -168,7 +252,7 @@ async def verify_dengue_prediction(
     ]
 
     try:
-        response = await get_llm_response(prompt)
+        response = await get_llm_response(prompt, task="verify")
         verification = _parse_verification_response(response)
         verification["verified"] = True
         verification["verifier"] = "LLM"
@@ -179,10 +263,9 @@ async def verify_dengue_prediction(
 
 
 def _parse_verification_response(response: str) -> dict:
-    """Parse LLM verification response, handling JSON extraction."""
+    """Parse LLM verification response strictly, handling JSON extraction and type validation."""
     text = (response or "").strip()
 
-    # Handle fenced JSON blocks
     if "```json" in text:
         text = text.split("```json", 1)[1].split("```", 1)[0]
     elif "```" in text:
@@ -191,24 +274,34 @@ def _parse_verification_response(response: str) -> dict:
     try:
         parsed = json.loads(text.strip())
     except json.JSONDecodeError:
-        # Try to find JSON object in the text
-        import re
         match = re.search(r"\{[\s\S]*\}", text)
         if match:
             parsed = json.loads(match.group(0))
         else:
             raise ValueError("No JSON found in LLM verification response")
 
-    # Validate required fields with defaults
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM verification response JSON must be an object")
+
+    raw_hint = parsed.get("dengue_type_hint")
+    dengue_hint = (
+        _parse_enum(raw_hint, _DENGUE_HINT_VALUES, "uncertain")
+        if raw_hint is not None
+        else None
+    )
+
+    justification = parsed.get("justification")
+    recommended_action = parsed.get("recommended_action")
+
     return {
-        "agreement": parsed.get("agreement", "partially_agree"),
-        "justification": parsed.get("justification", "Verification completed."),
-        "confidence_assessment": parsed.get("confidence_assessment", "appropriate"),
-        "safety_flags": parsed.get("safety_flags", []),
-        "additional_diseases_to_consider": parsed.get("additional_diseases_to_consider", []),
-        "dengue_type_hint": parsed.get("dengue_type_hint"),
-        "recommended_action": parsed.get("recommended_action", "Consult a doctor."),
-        "emergency_warning": bool(parsed.get("emergency_warning", False)),
+        "agreement": _parse_enum(parsed.get("agreement"), _AGREEMENT_VALUES, "partially_agree"),
+        "justification": str(justification).strip() if isinstance(justification, str) and justification.strip() else "Verification completed.",
+        "confidence_assessment": _parse_enum(parsed.get("confidence_assessment"), _CONFIDENCE_VALUES, "appropriate"),
+        "safety_flags": _parse_str_list(parsed.get("safety_flags")),
+        "additional_diseases_to_consider": _parse_str_list(parsed.get("additional_diseases_to_consider")),
+        "dengue_type_hint": dengue_hint,
+        "recommended_action": str(recommended_action).strip() if isinstance(recommended_action, str) and recommended_action.strip() else "Consult a doctor.",
+        "emergency_warning": _parse_strict_bool(parsed.get("emergency_warning"), default=False),
     }
 
 
@@ -217,7 +310,13 @@ def _fallback_verification(ml_prediction: dict) -> dict:
     Fallback verification when LLM is unavailable.
     Returns a cautious response that recommends doctor consultation.
     """
-    confidence = ml_prediction.get("confidence", ml_prediction.get("probability", 0.0))
+    raw_conf = ml_prediction.get("confidence", ml_prediction.get("probability", 0.0))
+    try:
+        confidence = float(raw_conf)
+    except (TypeError, ValueError):
+        confidence = 0.0
+
+    is_high_risk = _is_high_risk_ml_prediction(ml_prediction)
 
     return {
         "verified": False,
@@ -232,5 +331,5 @@ def _fallback_verification(ml_prediction: dict) -> dict:
         "safety_flags": ["LLM verification unavailable — treat results with extra caution"],
         "additional_diseases_to_consider": [],
         "recommended_action": "Consult a doctor to confirm this assessment.",
-        "emergency_warning": confidence >= 0.8,
+        "emergency_warning": is_high_risk and confidence >= 0.7,
     }

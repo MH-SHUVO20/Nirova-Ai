@@ -44,6 +44,12 @@ async def lifespan(app: FastAPI):
 
     app.state.mongo_connected = False
 
+    if not settings.DEBUG and (
+        settings.SECRET_KEY == "dev-secret-change-me" or len(settings.SECRET_KEY) < 16
+    ):
+        raise RuntimeError(
+            "Unsafe SECRET_KEY in production (DEBUG=false). Set a strong random SECRET_KEY in .env."
+        )
     if settings.SECRET_KEY == "dev-secret-change-me":
         log.warning("SECRET_KEY is using the default dev value; set SECRET_KEY in .env for production.")
     elif len(settings.SECRET_KEY) < 32:
@@ -153,6 +159,9 @@ async def add_security_headers(request: Request, call_next):
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-XSS-Protection"] = "1; mode=block"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(), payment=(), usb=(), camera=(self), microphone=(self)"
+    if request.url.path.startswith(("/api/auth/", "/api/admin/")):
+        response.headers["Cache-Control"] = "no-store"
     if settings.COOKIE_SECURE:
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
@@ -226,6 +235,19 @@ async def health_check():
         "mongo_connected": mongo_connected,
     }
 
+
+@app.get("/ready", tags=["Status"])
+async def readiness_check():
+    mongo_connected = bool(getattr(app.state, "mongo_connected", False))
+    status_code = 200 if mongo_connected else 503
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "status": "ready" if mongo_connected else "not_ready",
+            "mongo_connected": mongo_connected,
+        },
+    )
+
 # ── Routers with /api prefix ──
 app.include_router(auth.router, prefix="/api")
 app.include_router(symptoms.router, prefix="/api")
@@ -245,7 +267,7 @@ if os.path.exists("static"):
     @app.get("/{full_path:path}")
     async def serve_frontend(full_path: str):
         # Let API and docs routes pass through
-        skip_exact = ["docs", "redoc", "openapi.json", "health"]
+        skip_exact = ["docs", "redoc", "openapi.json", "health", "ready"]
         skip_prefix = ["api/"]
         if full_path in skip_exact or any(full_path.startswith(s) for s in skip_prefix):
             from fastapi import HTTPException

@@ -17,6 +17,7 @@ from fastapi import HTTPException, status, Request
 from app.core.config import settings
 from app.core.database import users
 from bson import ObjectId
+from bson.errors import InvalidId
 
 # bcrypt is the industry standard for password hashing
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -37,11 +38,11 @@ def create_token(user_id: str) -> str:
     The token expires after 7 days (configured in settings).
     Includes a unique JTI (JWT ID) for revocation support.
     """
-    expire = datetime.now(timezone.utc) + timedelta(
-        minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES
-    )
+    now = datetime.now(timezone.utc)
+    expire = now + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     payload = {
         "sub": user_id,      # subject = user ID
+        "iat": int(now.timestamp()),  # issued-at for password-change invalidation
         "exp": expire,       # expiration time
         "jti": str(uuid.uuid4()),  # unique token ID for revocation
     }
@@ -66,6 +67,21 @@ def decode_token(token: str) -> dict:
             detail="Token is invalid or has expired. Please log in again.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+
+def is_token_fresh_for_user(user: dict, payload: dict) -> bool:
+    """Return False if the user's password was changed after this JWT was issued."""
+    pwd_changed = user.get("password_changed_at")
+    if pwd_changed is None:
+        return True
+    if isinstance(pwd_changed, datetime):
+        if pwd_changed.tzinfo is None:
+            pwd_changed = pwd_changed.replace(tzinfo=timezone.utc)
+        changed_ts = int(pwd_changed.timestamp())
+    else:
+        changed_ts = int(pwd_changed)
+    token_iat = payload.get("iat")
+    return token_iat is not None and float(token_iat) >= changed_ts
 
 
 async def get_current_user(
@@ -111,7 +127,15 @@ async def get_current_user(
         )
 
     # Look up the user in MongoDB
-    user = await users().find_one({"_id": ObjectId(user_id)})
+    try:
+        user_oid = ObjectId(user_id)
+    except (InvalidId, TypeError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication token"
+        )
+
+    user = await users().find_one({"_id": user_oid})
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -122,6 +146,12 @@ async def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="This account has been disabled by an administrator."
+        )
+
+    if not is_token_fresh_for_user(user, payload):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Password was changed. Please log in again."
         )
 
     return user

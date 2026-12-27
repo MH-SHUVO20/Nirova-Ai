@@ -53,17 +53,26 @@ export default function TimelinePage() {
   const exportCsv = () => {
     if (!data?.timeline?.length) return
 
-    const header = ['date', 'severity', 'risk_score', 'predicted_disease', 'triage_color']
+    const esc = (v) => {
+      let s = String(v ?? '')
+      if (/^[=+\-@\t\r]/.test(s)) {
+        s = `'${s}`
+      }
+      return `"${s.replaceAll('"', '""')}"`
+    }
+
+    const header = ['date', 'severity', 'risk_score', 'predicted_disease', 'triage_color', 'symptoms']
     const rows = data.timeline.map((entry) => [
       entry.date,
       entry.severity,
       entry.risk_score,
       entry.predicted_disease || '',
       entry.triage_color || '',
+      Array.isArray(entry.symptoms) ? entry.symptoms.join('; ') : (entry.symptoms || ''),
     ])
 
     const csv = [header, ...rows]
-      .map((row) => row.map((v) => `"${String(v).replaceAll('"', '""')}"`).join(','))
+      .map((row) => row.map(esc).join(','))
       .join('\n')
 
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
@@ -110,7 +119,7 @@ export default function TimelinePage() {
 
   return (
     <div className="animate-fade-in">
-      <div className="flex items-center justify-between mb-8">
+      <div className="flex flex-wrap items-center justify-between gap-4 mb-8">
         <div>
           <h1 className="section-title flex items-center gap-3 mb-1">
             <FiBarChart2 className="text-primary-400" />
@@ -119,7 +128,7 @@ export default function TimelinePage() {
           <p className="text-theme-muted">Review your symptom history, risk trajectory, and active alerts.</p>
         </div>
         {/* Period selector */}
-        <div className="flex gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {[7, 14, 30].map(d => (
             <button key={d} onClick={() => setDays(d)}
               className={`px-4 py-2 rounded-xl text-sm font-medium transition-all ${
@@ -141,7 +150,7 @@ export default function TimelinePage() {
       </div>
 
       {/* Stats */}
-      <div className="grid grid-cols-4 gap-4 mb-6">
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
         {[
           { label: 'Total Logs',     value: data?.summary?.total_logs || 0 },
           { label: 'Avg Severity',   value: `${data?.summary?.average_severity || 0}/10` },

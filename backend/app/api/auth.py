@@ -82,17 +82,55 @@ def _send_reset_email(recipient: str, token: str, expires_at: datetime, reset_li
     if not _smtp_ready():
         return False
 
+    expires_label = expires_at.strftime("%b %d, %Y at %H:%M UTC")
     msg = EmailMessage()
-    msg["Subject"] = "NirovaAI password reset"
-    msg["From"] = settings.SMTP_FROM_EMAIL
+    msg["Subject"] = "Reset your NirovaAI password"
+    msg["From"] = f"NirovaAI <{settings.SMTP_FROM_EMAIL}>"
     msg["To"] = recipient
     msg.set_content(
-        "You requested a password reset for your NirovaAI account.\n\n"
-        f"Reset link: {reset_link}\n\n"
-        "If the button/link does not open, use the token below manually.\n"
-        f"Reset token: {token}\n"
-        f"Expires at (UTC): {expires_at.isoformat()}\n\n"
-        "If you did not request this, you can ignore this email."
+        "You requested to reset your NirovaAI password.\n\n"
+        f"Open this link to choose a new password:\n{reset_link}\n\n"
+        f"This link expires on {expires_label}.\n\n"
+        "If you did not request this, you can safely ignore this email — your password will not change."
+    )
+    msg.add_alternative(
+        f"""<!DOCTYPE html>
+<html lang="en">
+  <body style="margin:0;padding:24px;background:#f4f7f8;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#111827;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:520px;margin:0 auto;background:#ffffff;border-radius:16px;border:1px solid #e5e7eb;overflow:hidden;">
+      <tr>
+        <td style="padding:24px 32px;background:#0d9488;color:#ffffff;">
+          <strong style="font-size:20px;letter-spacing:-0.01em;">NirovaAI</strong>
+        </td>
+      </tr>
+      <tr>
+        <td style="padding:32px;">
+          <h1 style="margin:0 0 12px;font-size:22px;color:#0f172a;">Reset your password</h1>
+          <p style="margin:0 0 24px;font-size:15px;line-height:1.6;color:#475569;">
+            We received a request to reset the password for your NirovaAI account. Click the button below to choose a new password.
+          </p>
+          <p style="margin:0 0 24px;">
+            <a href="{reset_link}" style="display:inline-block;padding:12px 24px;background:#0d9488;color:#ffffff;text-decoration:none;font-weight:600;font-size:15px;border-radius:10px;">
+              Reset Password
+            </a>
+          </p>
+          <p style="margin:0 0 8px;font-size:13px;line-height:1.5;color:#64748b;">
+            This link expires on <strong>{expires_label}</strong>.
+          </p>
+          <p style="margin:0;font-size:13px;line-height:1.5;color:#64748b;">
+            If you didn&apos;t request a password reset, you can safely ignore this email — your account remains secure.
+          </p>
+          <hr style="border:none;border-top:1px solid #e5e7eb;margin:24px 0;" />
+          <p style="margin:0;font-size:12px;line-height:1.5;color:#94a3b8;word-break:break-all;">
+            If the button doesn&apos;t work, copy and paste this link into your browser:<br />
+            <a href="{reset_link}" style="color:#0d9488;">{reset_link}</a>
+          </p>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>""",
+        subtype="html",
     )
 
     try:

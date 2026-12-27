@@ -8,8 +8,11 @@ Provider order:
 4) Rule-based emergency response
 """
 
+from collections import deque
 from typing import AsyncGenerator
+import asyncio
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 
 import google.generativeai as genai
@@ -23,6 +26,190 @@ log = logging.getLogger(__name__)
 _groq_client: AsyncGroq | None = None
 _gemini_configured = False
 _provider_disabled_until: dict[str, datetime] = {}
+
+# Lightweight in-memory LLM telemetry ring buffer (newest first via reversed iteration)
+_llm_event_log: deque[dict] = deque(maxlen=500)
+_provider_stats: dict[str, dict] = {
+    "groq": {"ok": 0, "error": 0, "total_ms": 0, "last_error": None, "last_model": None, "last_at": None},
+    "gemini": {"ok": 0, "error": 0, "total_ms": 0, "last_error": None, "last_model": None, "last_at": None},
+    "huggingface": {"ok": 0, "error": 0, "total_ms": 0, "last_error": None, "last_model": None, "last_at": None},
+    "rule_based": {"ok": 0, "error": 0, "total_ms": 0, "last_error": None, "last_model": None, "last_at": None},
+}
+_last_used_model: dict[str, str] = {}
+
+
+def _sanitize_error(exc: Exception) -> str:
+    text = str(exc) or type(exc).__name__
+    # Guard against accidentally leaking any configured key inside provider error messages
+    for secret in (settings.GROQ_API_KEY, settings.GEMINI_API_KEY, settings.HF_API_KEY):
+        if secret and len(secret) > 6 and secret in text:
+            text = text.replace(secret, "[REDACTED]")
+    return text[:400]
+
+
+def _prompt_chars(messages: list) -> int:
+    total = 0
+    for m in messages:
+        if isinstance(m, dict):
+            total += len(str(m.get("content", "")))
+    return total
+
+
+async def _persist_llm_log(entry: dict) -> None:
+    try:
+        from app.core.database import llm_logs
+        doc = {**entry, "created_at": datetime.now(timezone.utc)}
+        await llm_logs().insert_one(doc)
+    except Exception:
+        # Telemetry must never break chat responses
+        pass
+
+
+def _record_llm_event(
+    *,
+    provider: str,
+    model: str | None,
+    operation: str,
+    status: str,
+    latency_ms: int,
+    prompt_chars: int = 0,
+    response_chars: int = 0,
+    error: str | None = None,
+) -> None:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    entry = {
+        "timestamp": now_iso,
+        "provider": provider,
+        "model": model or "",
+        "operation": operation,
+        "status": status,
+        "latency_ms": int(latency_ms),
+        "prompt_chars": int(prompt_chars),
+        "response_chars": int(response_chars),
+        "error": error or "",
+    }
+    _llm_event_log.append(entry)
+
+    stats = _provider_stats.setdefault(
+        provider,
+        {"ok": 0, "error": 0, "total_ms": 0, "last_error": None, "last_model": None, "last_at": None},
+    )
+    if status == "error":
+        stats["error"] += 1
+        stats["last_error"] = error or "Unknown error"
+    else:
+        stats["ok"] += 1
+        stats["total_ms"] += int(latency_ms)
+    if model:
+        stats["last_model"] = model
+    stats["last_at"] = now_iso
+
+    try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(_persist_llm_log(entry))
+    except RuntimeError:
+        pass
+
+
+def get_llm_status() -> dict:
+    """Return provider health, routing order, cooldowns, and counters for admin panel."""
+    now = datetime.now(timezone.utc)
+    configured = {
+        "groq": bool(settings.GROQ_API_KEY),
+        "gemini": bool(settings.GEMINI_API_KEY),
+        "huggingface": bool(settings.HF_API_KEY),
+    }
+    models = {
+        "groq": _GROQ_CHAT_MODELS,
+        "gemini": _GEMINI_CHAT_MODELS,
+        "huggingface": [
+            settings.HF_MODEL,
+            "Qwen/Qwen2.5-72B-Instruct",
+            "Qwen/Qwen2.5-32B-Instruct",
+        ],
+    }
+    providers = []
+    for name in ("groq", "gemini", "huggingface", "rule_based"):
+        st = _provider_stats.get(name, {})
+        disabled_until = _provider_disabled_until.get(name)
+        in_cooldown = bool(disabled_until and disabled_until > now)
+        if name == "rule_based":
+            state = "fallback"
+        elif not configured.get(name, False):
+            state = "unconfigured"
+        elif in_cooldown:
+            state = "cooldown"
+        else:
+            state = "healthy"
+        ok_count = int(st.get("ok", 0))
+        providers.append({
+            "name": name,
+            "state": state,
+            "configured": configured.get(name, True),
+            "cooldown_until": disabled_until.isoformat() if in_cooldown else None,
+            "ok_count": ok_count,
+            "error_count": int(st.get("error", 0)),
+            "avg_latency_ms": round(st.get("total_ms", 0) / ok_count) if ok_count else 0,
+            "last_model": st.get("last_model"),
+            "last_error": st.get("last_error"),
+            "last_at": st.get("last_at"),
+            "models": models.get(name, []),
+        })
+    return {
+        "routing_mode": settings.LLM_ROUTING_MODE,
+        "provider_order": _provider_order(),
+        "providers": providers,
+    }
+
+
+def get_recent_llm_events(limit: int = 100) -> list[dict]:
+    items = list(reversed(_llm_event_log))
+    return items[: max(1, min(limit, 500))]
+
+
+def reset_provider_cooldowns() -> None:
+    _provider_disabled_until.clear()
+
+
+async def probe_providers() -> list[dict]:
+    """Run lightweight live test prompts against all configured providers."""
+    probe_messages = [{"role": "user", "content": "Reply with OK"}]
+    results = []
+    for name in ("groq", "gemini", "huggingface"):
+        configured = bool(
+            (name == "groq" and settings.GROQ_API_KEY)
+            or (name == "gemini" and settings.GEMINI_API_KEY)
+            or (name == "huggingface" and settings.HF_API_KEY)
+        )
+        if not configured:
+            results.append({"provider": name, "status": "unconfigured", "model": "", "latency_ms": 0, "error": "API key not set"})
+            continue
+
+        start = time.monotonic()
+        try:
+            if name == "groq":
+                out = await _groq_complete(probe_messages)
+            elif name == "gemini":
+                out = await _gemini_complete(probe_messages)
+            else:
+                out = await _huggingface_complete(probe_messages)
+            elapsed = int((time.monotonic() - start) * 1000)
+            model = _last_used_model.get(name, "")
+            _provider_disabled_until.pop(name, None)
+            _record_llm_event(
+                provider=name, model=model, operation="probe",
+                status="ok", latency_ms=elapsed, prompt_chars=13, response_chars=len(out or ""),
+            )
+            results.append({"provider": name, "status": "ok", "model": model, "latency_ms": elapsed, "error": ""})
+        except Exception as exc:
+            elapsed = int((time.monotonic() - start) * 1000)
+            err = _sanitize_error(exc)
+            _record_llm_event(
+                provider=name, model=_last_used_model.get(name, ""), operation="probe",
+                status="error", latency_ms=elapsed, prompt_chars=13, error=err,
+            )
+            results.append({"provider": name, "status": "error", "model": _last_used_model.get(name, ""), "latency_ms": elapsed, "error": err})
+    return results
 
 
 def _provider_order() -> list[str]:
@@ -105,32 +292,78 @@ async def get_llm_response(messages: list) -> str:
     if not messages:
         return _normalize_response(_rule_based_response([]))
 
+    p_chars = _prompt_chars(messages)
     for provider in _provider_order():
         if _is_disabled(provider):
             continue
+        started = time.monotonic()
         try:
             if provider == "groq":
-                return _normalize_response(await _groq_complete(messages))
-            if provider == "gemini":
-                return _normalize_response(await _gemini_complete(messages))
-            if provider == "huggingface":
-                return _normalize_response(await _huggingface_complete(messages))
+                out = _normalize_response(await _groq_complete(messages))
+            elif provider == "gemini":
+                out = _normalize_response(await _gemini_complete(messages))
+            else:
+                out = _normalize_response(await _huggingface_complete(messages))
+            _record_llm_event(
+                provider=provider,
+                model=_last_used_model.get(provider, ""),
+                operation="complete",
+                status="ok",
+                latency_ms=int((time.monotonic() - started) * 1000),
+                prompt_chars=p_chars,
+                response_chars=len(out),
+            )
+            return out
         except Exception as exc:
             _mark_failure(provider, exc)
+            err_msg = _sanitize_error(exc)
+            _record_llm_event(
+                provider=provider,
+                model=_last_used_model.get(provider, ""),
+                operation="complete",
+                status="error",
+                latency_ms=int((time.monotonic() - started) * 1000),
+                prompt_chars=p_chars,
+                error=err_msg,
+            )
             log.warning(f"{provider} failed: {exc}")
 
-    return _normalize_response(_rule_based_response(messages))
+    fallback = _normalize_response(_rule_based_response(messages))
+    _record_llm_event(
+        provider="rule_based",
+        model="fallback",
+        operation="complete",
+        status="fallback",
+        latency_ms=0,
+        prompt_chars=p_chars,
+        response_chars=len(fallback),
+        error="All cloud LLM providers unavailable or in cooldown",
+    )
+    return fallback
 
 
 async def stream_llm_response(messages: list) -> AsyncGenerator[str, None]:
     """Stream response with provider routing; non-stream providers are chunked by words."""
+    p_chars = _prompt_chars(messages)
     for provider in _provider_order():
         if _is_disabled(provider):
             continue
+        started = time.monotonic()
         try:
             if provider == "groq":
+                r_chars = 0
                 async for token in _groq_stream(messages):
+                    r_chars += len(token)
                     yield token
+                _record_llm_event(
+                    provider=provider,
+                    model=_last_used_model.get(provider, ""),
+                    operation="stream",
+                    status="ok",
+                    latency_ms=int((time.monotonic() - started) * 1000),
+                    prompt_chars=p_chars,
+                    response_chars=r_chars,
+                )
                 return
 
             if provider == "gemini":
@@ -138,15 +371,45 @@ async def stream_llm_response(messages: list) -> AsyncGenerator[str, None]:
             else:
                 response = _normalize_response(await _huggingface_complete(messages))
 
+            _record_llm_event(
+                provider=provider,
+                model=_last_used_model.get(provider, ""),
+                operation="stream",
+                status="ok",
+                latency_ms=int((time.monotonic() - started) * 1000),
+                prompt_chars=p_chars,
+                response_chars=len(response),
+            )
             for word in response.split():
                 yield word + " "
             return
 
         except Exception as exc:
             _mark_failure(provider, exc)
+            err_msg = _sanitize_error(exc)
+            _record_llm_event(
+                provider=provider,
+                model=_last_used_model.get(provider, ""),
+                operation="stream",
+                status="error",
+                latency_ms=int((time.monotonic() - started) * 1000),
+                prompt_chars=p_chars,
+                error=err_msg,
+            )
             log.warning(f"{provider} stream failed: {exc}")
 
-    yield _normalize_response(_rule_based_response(messages))
+    fallback = _normalize_response(_rule_based_response(messages))
+    _record_llm_event(
+        provider="rule_based",
+        model="fallback",
+        operation="stream",
+        status="fallback",
+        latency_ms=0,
+        prompt_chars=p_chars,
+        response_chars=len(fallback),
+        error="All cloud LLM providers unavailable or in cooldown",
+    )
+    yield fallback
 
 
 _GROQ_CHAT_MODELS = [
@@ -168,6 +431,7 @@ async def _groq_complete(messages: list) -> str:
             )
             content = completion.choices[0].message.content or ""
             if content:
+                _last_used_model["groq"] = model_name
                 return content
         except Exception as exc:
             last_error = exc
@@ -193,6 +457,8 @@ async def _groq_stream(messages: list) -> AsyncGenerator[str, None]:
             async for chunk in stream:
                 token = chunk.choices[0].delta.content
                 if token:
+                    if not yielded_any:
+                        _last_used_model["groq"] = model_name
                     yielded_any = True
                     yield token
             if yielded_any:
@@ -232,6 +498,7 @@ async def _gemini_complete(messages: list) -> str:
                 timeout=30,
             )
             if response and response.text:
+                _last_used_model["gemini"] = model_name
                 return response.text
         except asyncio.TimeoutError:
             last_error = RuntimeError(f"Gemini {model_name} timed out after 30s")
@@ -286,6 +553,7 @@ async def _huggingface_complete(messages: list) -> str:
                 data = response.json()
                 choices = data.get("choices") or []
                 if choices:
+                    _last_used_model["huggingface"] = model_name
                     return choices[0].get("message", {}).get("content", "")
             except Exception as exc:
                 last_error = exc

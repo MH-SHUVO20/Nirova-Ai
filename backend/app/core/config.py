@@ -87,6 +87,9 @@ class Settings(BaseSettings):
     CLOUDINARY_API_KEY: str = ""
     CLOUDINARY_API_SECRET: str = ""
 
+    # Admin console access (comma-separated lowercase emails; empty = disabled)
+    ADMIN_EMAILS: str = ""
+
     # SMTP email (optional)
     SMTP_HOST: str = ""
     SMTP_PORT: int = 587
@@ -129,6 +132,11 @@ class Settings(BaseSettings):
     def allowed_origins_list(self) -> List[str]:
         """Parse comma-separated origins into a list"""
         return [origin.strip() for origin in self.ALLOWED_ORIGINS.split(",")]
+
+    @property
+    def admin_emails_list(self) -> List[str]:
+        """Parse comma-separated admin emails (normalized lowercase)."""
+        return [e.strip().lower() for e in self.ADMIN_EMAILS.split(",") if e.strip()]
 
 
 @lru_cache()

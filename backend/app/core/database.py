@@ -145,6 +145,13 @@ async def setup_indexes():
             IndexModel([("content", "text")]),
         ])
 
+        # Admin LLM logs: fast newest-first lookup + auto-expire after 14 days
+        await db.llm_logs.create_indexes([
+            IndexModel([("created_at", DESCENDING)]),
+            IndexModel([("provider", ASCENDING), ("status", ASCENDING)]),
+            IndexModel([("created_at", ASCENDING)], expireAfterSeconds=14 * 24 * 3600),
+        ])
+
         log.info("Database indexes created")
 
     except Exception as e:
@@ -194,3 +201,7 @@ def vision_analyses():
 
 def symptom_analyses():
     return get_db().symptom_analyses
+
+
+def llm_logs():
+    return get_db().llm_logs

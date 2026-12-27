@@ -21,7 +21,7 @@ from app.core.errors import (
     RequestLogger,
 )
 
-from app.api import auth, symptoms, chat, health, vision, language, analytics
+from app.api import auth, symptoms, chat, health, vision, language, analytics, admin
 
 from app.core.rate_limit import limiter
 from slowapi import _rate_limit_exceeded_handler
@@ -234,6 +234,7 @@ app.include_router(health.router, prefix="/api")
 app.include_router(vision.router, prefix="/api")
 app.include_router(language.router, prefix="/api")
 app.include_router(analytics.router, prefix="/api")
+app.include_router(admin.router, prefix="/api")
 
 # ── Serve React Frontend — MUST BE LAST ──
 

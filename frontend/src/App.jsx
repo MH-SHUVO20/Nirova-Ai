@@ -15,6 +15,7 @@ import SkinPage from './pages/SkinPage'
 import LabReportPage from './pages/LabReportPage'
 import PrescriptionPage from './pages/PrescriptionPage'
 import TimelinePage from './pages/TimelinePage'
+import AdminLogsPage from './pages/AdminLogsPage'
 
 // Protect routes - redirect to login if not authenticated
 function PrivateRoute({ children }) {
@@ -63,6 +64,7 @@ export default function App() {
           <Route path="lab-report" element={<LabReportPage />} />
           <Route path="prescription" element={<PrescriptionPage />} />
           <Route path="timeline" element={<TimelinePage />} />
+          <Route path="admin" element={<AdminLogsPage />} />
         </Route>
 
         {/* Catch-all */}

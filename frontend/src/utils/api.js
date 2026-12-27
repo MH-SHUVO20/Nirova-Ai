@@ -167,4 +167,14 @@ export const createChatSocket = () => {
   return new WebSocket(`${wsUrl}/chat/ws`)
 }
 
+export const adminAPI = {
+  overview: () => api.get('/admin/overview'),
+  llmLogs: ({ provider = 'all', status = 'all', limit = 100 } = {}) =>
+    api.get(`/admin/llm-logs?provider=${encodeURIComponent(provider)}&status=${encodeURIComponent(status)}&limit=${limit}`),
+  chatLogs: ({ q = '', agentMode = 'all', limit = 50 } = {}) =>
+    api.get(`/admin/chat-logs?q=${encodeURIComponent(q)}&agent_mode=${encodeURIComponent(agentMode)}&limit=${limit}`),
+  resetProviders: () => api.post('/admin/providers/reset'),
+  testProviders: () => api.post('/admin/providers/test', {}, { timeout: 60000 }),
+}
+
 export default api

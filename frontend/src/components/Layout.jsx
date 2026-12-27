@@ -4,7 +4,7 @@ import { useAuth } from '../context/AuthContext'
 import { useTheme } from '../context/ThemeContext'
 import {
   FiGrid, FiActivity, FiMessageCircle, FiCamera, FiFileText, FiClipboard,
-  FiBarChart2, FiLogOut, FiUser, FiTarget, FiMenu, FiX, FiMoon, FiSun
+  FiBarChart2, FiLogOut, FiUser, FiTarget, FiMenu, FiX, FiMoon, FiSun, FiShield
 } from 'react-icons/fi'
 
 const navItems = [
@@ -25,15 +25,22 @@ export default function Layout() {
   const location = useLocation()
   const [sidebarOpen, setSidebarOpen] = useState(false)
 
+  const visibleNavItems = useMemo(() => {
+    if (user?.is_admin) {
+      return [...navItems, { to: '/app/admin', icon: FiShield, label: 'Admin Logs' }]
+    }
+    return navItems
+  }, [user?.is_admin])
+
   const pageTitle = useMemo(() => {
-    const active = navItems.find((item) => {
+    const active = visibleNavItems.find((item) => {
       if (item.exact) {
         return location.pathname === item.to
       }
       return location.pathname.startsWith(item.to)
     })
     return active?.label || 'Dashboard'
-  }, [location.pathname])
+  }, [location.pathname, visibleNavItems])
 
   const handleLogout = () => {
     logout()
@@ -82,7 +89,7 @@ export default function Layout() {
 
         {/* Navigation */}
         <nav className="flex-1 p-4 space-y-1">
-          {navItems.map(({ to, icon: Icon, label, exact }) => (
+          {visibleNavItems.map(({ to, icon: Icon, label, exact }) => (
             <NavLink
               key={to}
               to={to}

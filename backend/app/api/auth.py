@@ -377,6 +377,7 @@ async def get_my_profile(current_user: dict = Depends(get_current_user)):
         "age": current_user.get("age"),
         "district": current_user.get("district"),
         "language": current_user.get("language", "en"),
+        "is_admin": str(current_user.get("email", "")).strip().lower() in settings.admin_emails_list,
         "total_symptom_logs": current_user.get("total_symptom_logs", 0),
         "member_since": current_user.get("created_at", "").isoformat()
                         if current_user.get("created_at") else None

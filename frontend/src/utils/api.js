@@ -97,6 +97,7 @@ export const authAPI = {
   logout:   ()     => api.post('/auth/logout'),
   logoutCleanup: () => api.post('/chat/logout-cleanup'),
   forgotPassword: (data) => api.post('/auth/forgot-password', data),
+  verifyResetCode: (data) => api.post('/auth/verify-reset-code', data),
   resetPassword: (data) => api.post('/auth/reset-password', data),
 }
 

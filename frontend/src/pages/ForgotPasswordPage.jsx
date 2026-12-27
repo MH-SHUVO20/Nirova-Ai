@@ -10,18 +10,24 @@ import {
   FiCheckCircle,
   FiEye,
   FiEyeOff,
+  FiCheck,
 } from 'react-icons/fi'
 import { authAPI, extractErrorMessage } from '../utils/api'
 
 const OTP_LENGTH = 6
 const RESEND_COOLDOWN_SECONDS = 60
+const STEPS = [
+  { id: 'email', label: 'Email' },
+  { id: 'otp', label: 'Verify' },
+  { id: 'password', label: 'Password' },
+]
 
 export default function ForgotPasswordPage() {
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   const prefilledEmail = (searchParams.get('email') || '').trim()
 
-  const [step, setStep] = useState('email') // 'email' | 'otp' | 'done'
+  const [step, setStep] = useState('email') // 'email' | 'otp' | 'password' | 'done'
   const [email, setEmail] = useState(prefilledEmail)
   const [digits, setDigits] = useState(Array(OTP_LENGTH).fill(''))
   const [newPassword, setNewPassword] = useState('')
@@ -32,6 +38,7 @@ export default function ForgotPasswordPage() {
   const [cooldown, setCooldown] = useState(0)
   const [errorBanner, setErrorBanner] = useState('')
   const otpRefs = useRef([])
+  const passwordRef = useRef(null)
 
   useEffect(() => {
     if (cooldown <= 0) return
@@ -42,15 +49,31 @@ export default function ForgotPasswordPage() {
   useEffect(() => {
     if (step === 'otp') {
       otpRefs.current[0]?.focus()
+    } else if (step === 'password') {
+      passwordRef.current?.focus()
     }
   }, [step])
 
   const code = digits.join('')
+  const currentStepIndex = step === 'done' ? 3 : STEPS.findIndex((s) => s.id === step)
   const passwordMismatch = useMemo(
     () => confirmPassword.length > 0 && newPassword !== confirmPassword,
     [newPassword, confirmPassword]
   )
+  const passwordStrength = useMemo(() => {
+    if (!newPassword) return { score: 0, label: '', color: '' }
+    let score = 0
+    if (newPassword.length >= 8) score++
+    if (/[A-Z]/.test(newPassword) && /[a-z]/.test(newPassword)) score++
+    if (/\d/.test(newPassword)) score++
+    if (/[^A-Za-z0-9]/.test(newPassword)) score++
+    if (score <= 1) return { score, label: 'Weak', color: 'bg-red-500' }
+    if (score === 2) return { score, label: 'Fair', color: 'bg-amber-500' }
+    if (score === 3) return { score, label: 'Good', color: 'bg-emerald-500' }
+    return { score, label: 'Strong', color: 'bg-teal-500' }
+  }, [newPassword])
 
+  // Step 1: Send 6-digit OTP
   const handleSendCode = async (e) => {
     if (e) e.preventDefault()
     const cleanEmail = email.trim()
@@ -71,7 +94,7 @@ export default function ForgotPasswordPage() {
       setDigits(Array(OTP_LENGTH).fill(''))
       setStep('otp')
       setCooldown(RESEND_COOLDOWN_SECONDS)
-      toast.success('6-digit verification code sent to your email')
+      toast.success('6-digit verification code sent')
     } catch (err) {
       const msg = extractErrorMessage(err) || 'Could not send verification code. Please try again.'
       setErrorBanner(msg)
@@ -82,51 +105,8 @@ export default function ForgotPasswordPage() {
     }
   }
 
-  const handleDigitChange = (idx, rawValue) => {
-    const cleaned = rawValue.replace(/\D/g, '')
-    if (!cleaned) {
-      const next = [...digits]
-      next[idx] = ''
-      setDigits(next)
-      return
-    }
-    const next = [...digits]
-    if (cleaned.length === 1) {
-      next[idx] = cleaned
-      setDigits(next)
-      if (idx < OTP_LENGTH - 1) otpRefs.current[idx + 1]?.focus()
-      return
-    }
-    // Distribute pasted/autofilled digits across boxes
-    for (let i = 0; i < cleaned.length && idx + i < OTP_LENGTH; i++) {
-      next[idx + i] = cleaned[i]
-    }
-    setDigits(next)
-    const target = Math.min(idx + cleaned.length, OTP_LENGTH - 1)
-    otpRefs.current[target]?.focus()
-  }
-
-  const handleDigitKeyDown = (idx, e) => {
-    if (e.key === 'Backspace' && !digits[idx] && idx > 0) {
-      otpRefs.current[idx - 1]?.focus()
-    } else if (e.key === 'ArrowLeft' && idx > 0) {
-      otpRefs.current[idx - 1]?.focus()
-    } else if (e.key === 'ArrowRight' && idx < OTP_LENGTH - 1) {
-      otpRefs.current[idx + 1]?.focus()
-    }
-  }
-
-  const handleOtpPaste = (e) => {
-    const pasted = (e.clipboardData.getData('text') || '').replace(/\D/g, '').slice(0, OTP_LENGTH)
-    if (!pasted) return
-    e.preventDefault()
-    const next = Array(OTP_LENGTH).fill('')
-    for (let i = 0; i < pasted.length; i++) next[i] = pasted[i]
-    setDigits(next)
-    otpRefs.current[Math.min(pasted.length, OTP_LENGTH - 1)]?.focus()
-  }
-
-  const handleResetPassword = async (e) => {
+  // Step 2: Verify 6-digit OTP before showing password step
+  const handleVerifyCode = async (e) => {
     e.preventDefault()
     setErrorBanner('')
 
@@ -134,6 +114,34 @@ export default function ForgotPasswordPage() {
       toast.error('Please enter the 6-digit verification code')
       return
     }
+
+    setLoading(true)
+    try {
+      await authAPI.verifyResetCode({
+        email: email.trim(),
+        code,
+      })
+      setStep('password')
+      toast.success('Code verified')
+    } catch (err) {
+      const msg = extractErrorMessage(err)
+      const displayMsg =
+        msg ||
+        (err.response?.status >= 500
+          ? 'Server error while verifying code. Please try again.'
+          : 'Invalid or expired code. Please try again.')
+      setErrorBanner(displayMsg)
+      toast.error(displayMsg)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  // Step 3: Set new password
+  const handleResetPassword = async (e) => {
+    e.preventDefault()
+    setErrorBanner('')
+
     if (newPassword.length < 8) {
       toast.error('New password must be at least 8 characters')
       return
@@ -159,13 +167,77 @@ export default function ForgotPasswordPage() {
         msg ||
         (err.response?.status >= 500
           ? 'Server error while resetting password. Please try again.'
-          : 'Invalid or expired code. Please try again.')
+          : 'Could not update password. Please request a new code.')
       setErrorBanner(displayMsg)
       toast.error(displayMsg)
+      if (err.response?.status === 400 || err.response?.status === 429) {
+        setStep('otp')
+        setDigits(Array(OTP_LENGTH).fill(''))
+      }
     } finally {
       setLoading(false)
     }
   }
+
+  const handleDigitChange = (idx, rawValue) => {
+    const cleaned = rawValue.replace(/\D/g, '')
+    if (!cleaned) {
+      const next = [...digits]
+      next[idx] = ''
+      setDigits(next)
+      return
+    }
+    const next = [...digits]
+    if (cleaned.length === 1) {
+      next[idx] = cleaned
+      setDigits(next)
+      if (idx < OTP_LENGTH - 1) otpRefs.current[idx + 1]?.focus()
+      return
+    }
+    for (let i = 0; i < cleaned.length && idx + i < OTP_LENGTH; i++) {
+      next[idx + i] = cleaned[i]
+    }
+    setDigits(next)
+    otpRefs.current[Math.min(idx + cleaned.length, OTP_LENGTH - 1)]?.focus()
+  }
+
+  const handleDigitKeyDown = (idx, e) => {
+    if (e.key === 'Backspace' && !digits[idx] && idx > 0) {
+      otpRefs.current[idx - 1]?.focus()
+    } else if (e.key === 'ArrowLeft' && idx > 0) {
+      otpRefs.current[idx - 1]?.focus()
+    } else if (e.key === 'ArrowRight' && idx < OTP_LENGTH - 1) {
+      otpRefs.current[idx + 1]?.focus()
+    }
+  }
+
+  const handleOtpPaste = (e) => {
+    const pasted = (e.clipboardData.getData('text') || '').replace(/\D/g, '').slice(0, OTP_LENGTH)
+    if (!pasted) return
+    e.preventDefault()
+    const next = Array(OTP_LENGTH).fill('')
+    for (let i = 0; i < pasted.length; i++) next[i] = pasted[i]
+    setDigits(next)
+    otpRefs.current[Math.min(pasted.length, OTP_LENGTH - 1)]?.focus()
+  }
+
+  const heading =
+    step === 'otp'
+      ? 'Check your email'
+      : step === 'password'
+        ? 'Create new password'
+        : step === 'done'
+          ? 'Password updated'
+          : 'Forgot password?'
+
+  const subheading =
+    step === 'otp'
+      ? `Enter the 6-digit code sent to ${email.trim()}. Expires in 10 minutes.`
+      : step === 'password'
+        ? `Choose a strong password for ${email.trim()}.`
+        : step === 'done'
+          ? 'You can now sign in with your new password.'
+          : 'Enter your email and we will send a 6-digit verification code.'
 
   return (
     <div className="min-h-screen bg-app flex items-center justify-center px-4 py-8">
@@ -174,30 +246,63 @@ export default function ForgotPasswordPage() {
       </div>
 
       <div className="w-full max-w-md relative z-10">
-        <div className="text-center mb-8">
-          <Link to="/" className="inline-flex items-center gap-2 mb-6">
+        <div className="text-center mb-6">
+          <Link to="/" className="inline-flex items-center gap-2 mb-5">
             <div className="w-10 h-10 rounded-xl bg-primary-600 flex items-center justify-center">
               <span className="text-white font-display font-bold">N</span>
             </div>
             <span className="font-display font-bold text-white text-2xl">NirovaAI</span>
           </Link>
-          <h2 className="font-display text-3xl font-bold text-theme">
-            {step === 'otp' ? 'Enter verification code' : step === 'done' ? 'Password updated' : 'Forgot password?'}
-          </h2>
-          <p className="text-theme-muted mt-2">
-            {step === 'otp'
-              ? `We sent a 6-digit code to ${email.trim()}. Expires in 10 minutes.`
-              : step === 'done'
-                ? 'You can now sign in with your new password.'
-                : 'Enter your email and we will send a 6-digit verification code.'}
-          </p>
+          <h2 className="font-display text-3xl font-bold text-theme">{heading}</h2>
+          <p className="text-theme-muted mt-2 text-sm">{subheading}</p>
         </div>
+
+        {/* 3-Step Progress Indicator */}
+        {step !== 'done' ? (
+          <div className="flex items-center justify-center gap-2 mb-6">
+            {STEPS.map((s, idx) => {
+              const completed = idx < currentStepIndex
+              const active = idx === currentStepIndex
+              return (
+                <div key={s.id} className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <div
+                      className={`w-6 h-6 rounded-full text-xs font-semibold flex items-center justify-center transition-colors ${
+                        completed
+                          ? 'bg-emerald-500 text-white'
+                          : active
+                            ? 'bg-primary-600 text-white'
+                            : 'bg-theme-soft border border-theme text-theme-muted'
+                      }`}
+                    >
+                      {completed ? <FiCheck size={12} /> : idx + 1}
+                    </div>
+                    <span
+                      className={`text-xs font-medium ${
+                        active ? 'text-theme' : 'text-theme-muted'
+                      }`}
+                    >
+                      {s.label}
+                    </span>
+                  </div>
+                  {idx < STEPS.length - 1 ? (
+                    <div
+                      className={`w-6 h-px ${
+                        completed ? 'bg-emerald-500' : 'bg-theme-soft border-t border-theme'
+                      }`}
+                    />
+                  ) : null}
+                </div>
+              )
+            })}
+          </div>
+        ) : null}
 
         <div className="card space-y-5">
           {step === 'done' ? (
             <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-4 text-sm text-theme flex items-center gap-3">
               <FiCheckCircle className="text-emerald-500 shrink-0" size={20} />
-              <span>Your password has been reset. Redirecting to sign in...</span>
+              <span>Your password has been updated. Redirecting to sign in...</span>
             </div>
           ) : step === 'email' ? (
             <form onSubmit={handleSendCode} className="space-y-5">
@@ -235,11 +340,11 @@ export default function ForgotPasswordPage() {
                 )}
               </button>
             </form>
-          ) : (
-            <form onSubmit={handleResetPassword} className="space-y-4">
+          ) : step === 'otp' ? (
+            <form onSubmit={handleVerifyCode} className="space-y-5">
               <div>
-                <label className="block text-sm font-medium text-theme mb-2 text-center">
-                  6-digit verification code
+                <label className="block text-sm font-medium text-theme mb-3 text-center">
+                  Verification code
                 </label>
                 <div className="flex justify-center gap-2" onPaste={handleOtpPaste}>
                   {digits.map((digit, idx) => (
@@ -258,8 +363,8 @@ export default function ForgotPasswordPage() {
                     />
                   ))}
                 </div>
-                <p className="text-xs text-theme-muted text-center mt-2">
-                  Didn&apos;t see it? Check Spam/Junk or{' '}
+                <p className="text-xs text-theme-muted text-center mt-3">
+                  Didn&apos;t receive it? Check Spam/Junk or{' '}
                   <button
                     type="button"
                     disabled={cooldown > 0 || resending}
@@ -275,11 +380,44 @@ export default function ForgotPasswordPage() {
                 </p>
               </div>
 
+              {errorBanner ? (
+                <div className="rounded-xl border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-500">
+                  {errorBanner}
+                </div>
+              ) : null}
+
+              <button
+                type="submit"
+                disabled={loading || code.length !== OTP_LENGTH}
+                className="btn-primary w-full flex items-center justify-center gap-2"
+              >
+                {loading ? (
+                  <><FiLoader className="animate-spin" size={16} /> Verifying...</>
+                ) : (
+                  <>Verify code</>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setStep('email')
+                  setErrorBanner('')
+                  setDigits(Array(OTP_LENGTH).fill(''))
+                }}
+                className="w-full text-center text-xs text-theme-muted hover:text-theme underline"
+              >
+                Use a different email
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleResetPassword} className="space-y-4">
               <div>
                 <label className="block text-sm font-medium text-theme mb-2">New password</label>
                 <div className="relative">
                   <FiLock className="absolute left-4 top-1/2 -translate-y-1/2 text-theme-muted" size={16} />
                   <input
+                    ref={passwordRef}
                     type={showPassword ? 'text' : 'password'}
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
@@ -297,6 +435,21 @@ export default function ForgotPasswordPage() {
                     {showPassword ? <FiEyeOff size={16} /> : <FiEye size={16} />}
                   </button>
                 </div>
+                {passwordStrength.score > 0 ? (
+                  <div className="mt-2 space-y-1">
+                    <div className="flex gap-1">
+                      {[1, 2, 3, 4].map((level) => (
+                        <div
+                          key={level}
+                          className={`h-1 flex-1 rounded-full ${
+                            level <= passwordStrength.score ? passwordStrength.color : 'bg-theme-soft'
+                          }`}
+                        />
+                      ))}
+                    </div>
+                    <p className="text-xs text-theme-muted">Strength: {passwordStrength.label}</p>
+                  </div>
+                ) : null}
               </div>
 
               <div>
@@ -326,26 +479,14 @@ export default function ForgotPasswordPage() {
 
               <button
                 type="submit"
-                disabled={loading || code.length !== OTP_LENGTH || passwordMismatch}
+                disabled={loading || newPassword.length < 8 || passwordMismatch}
                 className="btn-primary w-full flex items-center justify-center gap-2"
               >
                 {loading ? (
-                  <><FiLoader className="animate-spin" size={16} /> Resetting password...</>
+                  <><FiLoader className="animate-spin" size={16} /> Updating password...</>
                 ) : (
-                  <>Reset password</>
+                  <>Update password</>
                 )}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setStep('email')
-                  setErrorBanner('')
-                  setDigits(Array(OTP_LENGTH).fill(''))
-                }}
-                className="w-full text-center text-xs text-theme-muted hover:text-theme underline"
-              >
-                Use a different email
               </button>
             </form>
           )}

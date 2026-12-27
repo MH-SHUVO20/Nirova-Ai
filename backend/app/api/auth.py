@@ -172,6 +172,11 @@ class ForgotPasswordRequest(BaseModel):
     district: str | None = None
 
 
+class VerifyResetCodeRequest(BaseModel):
+    email: EmailStr
+    code: str
+
+
 class ResetPasswordRequest(BaseModel):
     email: EmailStr
     token: str = ""
@@ -448,9 +453,16 @@ async def forgot_password(data: ForgotPasswordRequest, request: Request):
     )
 
 
-@router.post("/reset-password")
-async def reset_password(data: ResetPasswordRequest, request: Request):
-    """Reset account password using email + 6-digit OTP code."""
+_RESET_FIELDS_UNSET = {
+    "password_reset_otp_hash": "",
+    "password_reset_token_hash": "",
+    "password_reset_expires_at": "",
+    "password_reset_attempts": "",
+    "password_reset_requested_at": "",
+}
+
+
+async def _verify_reset_otp_or_raise(email: str, raw_code: str, request: Request) -> tuple[dict, str]:
     ip_key = _client_ip(request)
     limited_ip = await is_rate_limited(
         f"rl:reset:ip:{ip_key}",
@@ -463,7 +475,7 @@ async def reset_password(data: ResetPasswordRequest, request: Request):
             detail="Too many reset attempts. Please try again later.",
         )
 
-    normalized_email = _normalize_email(data.email)
+    normalized_email = _normalize_email(email)
     limited_email = await is_rate_limited(
         f"rl:reset:email:{normalized_email}",
         settings.RESET_PASSWORD_TOKEN_LIMIT_PER_HOUR,
@@ -475,13 +487,9 @@ async def reset_password(data: ResetPasswordRequest, request: Request):
             detail="Too many attempts for this account. Please try again later.",
         )
 
-    raw_code = (data.code if data.code is not None else data.token) or ""
-    clean_code = "".join(raw_code.split())
+    clean_code = "".join((raw_code or "").split())
     if len(clean_code) != 6 or not clean_code.isdigit():
         raise HTTPException(status_code=400, detail="Please enter a valid 6-digit code.")
-
-    if len(data.new_password) < 8:
-        raise HTTPException(status_code=400, detail="New password must be at least 8 characters.")
 
     user = await users().find_one({"email": normalized_email})
     stored_hash = user.get("password_reset_otp_hash") if user else None
@@ -493,52 +501,19 @@ async def reset_password(data: ResetPasswordRequest, request: Request):
     if isinstance(expires_at, datetime) and expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
     if expires_at < datetime.now(timezone.utc):
-        await users().update_one(
-            {"_id": user["_id"]},
-            {
-                "$unset": {
-                    "password_reset_otp_hash": "",
-                    "password_reset_token_hash": "",
-                    "password_reset_expires_at": "",
-                    "password_reset_attempts": "",
-                    "password_reset_requested_at": "",
-                }
-            },
-        )
+        await users().update_one({"_id": user["_id"]}, {"$unset": _RESET_FIELDS_UNSET})
         raise HTTPException(status_code=400, detail="This verification code has expired. Please request a new one.")
 
     attempts = int(user.get("password_reset_attempts", 0))
     if attempts >= PASSWORD_RESET_MAX_ATTEMPTS:
-        await users().update_one(
-            {"_id": user["_id"]},
-            {
-                "$unset": {
-                    "password_reset_otp_hash": "",
-                    "password_reset_token_hash": "",
-                    "password_reset_expires_at": "",
-                    "password_reset_attempts": "",
-                    "password_reset_requested_at": "",
-                }
-            },
-        )
+        await users().update_one({"_id": user["_id"]}, {"$unset": _RESET_FIELDS_UNSET})
         raise HTTPException(status_code=429, detail="Too many wrong attempts. Please request a new code.")
 
     candidate_hash = _hash_reset_otp(normalized_email, clean_code)
     if not hmac.compare_digest(candidate_hash, stored_hash):
         new_attempts = attempts + 1
         if new_attempts >= PASSWORD_RESET_MAX_ATTEMPTS:
-            await users().update_one(
-                {"_id": user["_id"]},
-                {
-                    "$unset": {
-                        "password_reset_otp_hash": "",
-                        "password_reset_token_hash": "",
-                        "password_reset_expires_at": "",
-                        "password_reset_attempts": "",
-                        "password_reset_requested_at": "",
-                    }
-                },
-            )
+            await users().update_one({"_id": user["_id"]}, {"$unset": _RESET_FIELDS_UNSET})
             raise HTTPException(
                 status_code=429,
                 detail="Too many wrong attempts. This code has been invalidated — please request a new one.",
@@ -553,17 +528,30 @@ async def reset_password(data: ResetPasswordRequest, request: Request):
             detail=f"Incorrect code. {remaining} {'attempt' if remaining == 1 else 'attempts'} left.",
         )
 
+    return user, clean_code
+
+
+@router.post("/verify-reset-code")
+async def verify_reset_code(data: VerifyResetCodeRequest, request: Request):
+    """Verify the 6-digit password reset OTP before showing the new-password step."""
+    await _verify_reset_otp_or_raise(data.email, data.code, request)
+    return {"valid": True, "message": "Verification code confirmed."}
+
+
+@router.post("/reset-password")
+async def reset_password(data: ResetPasswordRequest, request: Request):
+    """Reset account password using email + 6-digit OTP code."""
+    if len(data.new_password) < 8:
+        raise HTTPException(status_code=400, detail="New password must be at least 8 characters.")
+
+    raw_code = (data.code if data.code is not None else data.token) or ""
+    user, _ = await _verify_reset_otp_or_raise(data.email, raw_code, request)
+
     await users().update_one(
         {"_id": user["_id"]},
         {
             "$set": {"hashed_password": hash_password(data.new_password)},
-            "$unset": {
-                "password_reset_otp_hash": "",
-                "password_reset_token_hash": "",
-                "password_reset_expires_at": "",
-                "password_reset_attempts": "",
-                "password_reset_requested_at": "",
-            },
+            "$unset": _RESET_FIELDS_UNSET,
         },
     )
 

@@ -161,7 +161,7 @@ export const createChatSocket = () => {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     wsUrl = `${protocol}//${window.location.host}${wsUrl}`
   } else {
-    wsUrl = wsUrl.replace('http', 'ws').replace('https', 'wss')
+    wsUrl = wsUrl.replace(/^http/, 'ws')
   }
   return new WebSocket(`${wsUrl}/chat/ws`)
 }

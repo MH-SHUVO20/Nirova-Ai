@@ -46,7 +46,14 @@ export default function ResetPasswordPage() {
       toast.success('Password updated successfully')
       setTimeout(() => navigate('/login', { replace: true }), 1500)
     } catch (err) {
-      toast.error(extractErrorMessage(err) || 'This reset link is invalid or has expired.')
+      const msg = extractErrorMessage(err)
+      if (msg) {
+        toast.error(msg)
+      } else if (err.response?.status >= 500) {
+        toast.error('Server error while resetting password. Please try again.')
+      } else {
+        toast.error('This reset link is invalid or has expired.')
+      }
     } finally {
       setLoading(false)
     }

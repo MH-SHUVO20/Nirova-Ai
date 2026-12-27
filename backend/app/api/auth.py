@@ -506,6 +506,8 @@ async def reset_password(data: ResetPasswordRequest, request: Request):
         raise HTTPException(status_code=400, detail="Invalid or expired reset token")
 
     expires_at = user.get("password_reset_expires_at")
+    if isinstance(expires_at, datetime) and expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
     if not expires_at or expires_at < datetime.now(timezone.utc):
         raise HTTPException(status_code=400, detail="Reset token has expired")
 

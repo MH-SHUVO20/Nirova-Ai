@@ -15,7 +15,7 @@ layer of safety before patients act on AI-generated guidance.
 
 import json
 import logging
-from typing import Dict, List, Optional
+from typing import List
 
 from app.ai.llm_router import get_llm_response
 

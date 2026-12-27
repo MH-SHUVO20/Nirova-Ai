@@ -42,7 +42,7 @@ jobs:
           pip install ruff pytest pytest-asyncio httpx
 
       - name: Lint with Ruff
-        run: ruff check app/ --output-format=github
+        run: ruff check app/ --select E,F --ignore E501 --output-format=github
 
       - name: Type check imports
         run: python -c "from app.main import app; print('✅ App imports OK')"

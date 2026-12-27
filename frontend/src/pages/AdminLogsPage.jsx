@@ -901,6 +901,12 @@ export default function AdminLogsPage() {
                   </span>
                 </div>
                 <div className="flex justify-between">
+                  <span>Jina AI Embeddings</span>
+                  <span className={sys.jina_embed_configured ? 'text-emerald-500 font-medium' : 'text-amber-500 font-medium'}>
+                    {sys.jina_embed_configured ? 'Configured' : 'Lexical only'}
+                  </span>
+                </div>
+                <div className="flex justify-between">
                   <span>Unresolved Alerts</span>
                   <span className="text-theme font-medium">{sys.unresolved_alerts ?? 0}</span>
                 </div>

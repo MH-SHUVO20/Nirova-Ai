@@ -72,8 +72,13 @@ class Settings(BaseSettings):
     CHAT_ORCHESTRATION_MODE: str = "langgraph"  # langgraph|classic
 
     # Startup behavior
-    # Preloading embeddings can download large model files on first run.
+    # Preloading local embeddings can download large model files on first run.
     PRELOAD_EMBEDDER: bool = False
+
+    # Jina AI Embeddings (free 10M tokens at jina.ai — zero local RAM, multilingual Bangla+English)
+    JINA_API_KEY: str = ""
+    JINA_EMBED_MODEL: str = "jina-embeddings-v3"
+    JINA_EMBED_DIMENSIONS: int = 512
 
     # Redis cache (optional — app works without it)
     # Get from: upstash.com (free tier)

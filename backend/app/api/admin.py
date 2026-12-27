@@ -28,6 +28,7 @@ from app.ai.llm_router import (
     probe_providers,
     reset_provider_cooldowns,
 )
+from app.ai.rag.embedder import embed_passages_async, jina_enabled
 from app.core import redis_client as redis_mod
 from app.core.config import settings
 from app.core.database import (
@@ -324,6 +325,7 @@ async def admin_overview(
                 and settings.SMTP_PASSWORD
                 and settings.SMTP_FROM_EMAIL
             ),
+            "jina_embed_configured": jina_enabled(),
         },
         "summary_24h": {
             "total_calls": total_24h,
@@ -785,18 +787,41 @@ async def admin_upload_knowledge(
     clean_source = (source or filename.rsplit(".", 1)[0]).strip()[:120]
     clean_category = (category or "guideline").strip().lower()[:60]
     now = datetime.now(timezone.utc)
-    docs = [
-        {
+    header_texts = [f"[{clean_source} | {clean_category}] {piece}" for piece in chunks]
+    vectors: list[list[float]] = []
+    embed_spec: dict = {"provider": "none", "model": "", "dimensions": 0}
+    try:
+        vectors, embed_spec = await embed_passages_async(header_texts)
+    except Exception as exc:
+        log.warning(f"Jina embedding failed during upload, storing text-only chunks: {exc}")
+
+    docs = []
+    for idx, piece in enumerate(chunks):
+        entry = {
             "source": clean_source,
             "category": clean_category,
             "content": piece,
             "created_at": now,
         }
-        for piece in chunks
-    ]
+        if idx < len(vectors):
+            entry["embedding"] = vectors[idx]
+            entry["embedding_provider"] = embed_spec["provider"]
+            entry["embedding_model"] = embed_spec["model"]
+        docs.append(entry)
+
     await knowledge().insert_many(docs)
-    await _record_audit(admin["email"], "knowledge_uploaded", clean_source, f"{len(docs)} chunks ({clean_category})")
-    return {"source": clean_source, "category": clean_category, "chunks_added": len(docs)}
+    await _record_audit(
+        admin["email"],
+        "knowledge_uploaded",
+        clean_source,
+        f"{len(docs)} chunks ({clean_category}, embed={embed_spec['provider']})",
+    )
+    return {
+        "source": clean_source,
+        "category": clean_category,
+        "chunks_added": len(docs),
+        "embedding_provider": embed_spec["provider"],
+    }
 
 
 @router.post("/knowledge/text")
@@ -814,18 +839,41 @@ async def admin_add_knowledge_text(
         raise HTTPException(status_code=400, detail="Please enter at least 40 characters of guideline text.")
 
     now = datetime.now(timezone.utc)
-    docs = [
-        {
+    header_texts = [f"[{clean_source} | {clean_category}] {piece}" for piece in chunks]
+    vectors: list[list[float]] = []
+    embed_spec: dict = {"provider": "none", "model": "", "dimensions": 0}
+    try:
+        vectors, embed_spec = await embed_passages_async(header_texts)
+    except Exception as exc:
+        log.warning(f"Jina embedding failed during text add, storing text-only chunks: {exc}")
+
+    docs = []
+    for idx, piece in enumerate(chunks):
+        entry = {
             "source": clean_source,
             "category": clean_category,
             "content": piece,
             "created_at": now,
         }
-        for piece in chunks
-    ]
+        if idx < len(vectors):
+            entry["embedding"] = vectors[idx]
+            entry["embedding_provider"] = embed_spec["provider"]
+            entry["embedding_model"] = embed_spec["model"]
+        docs.append(entry)
+
     await knowledge().insert_many(docs)
-    await _record_audit(admin["email"], "knowledge_added", clean_source, f"{len(docs)} chunks ({clean_category})")
-    return {"source": clean_source, "category": clean_category, "chunks_added": len(docs)}
+    await _record_audit(
+        admin["email"],
+        "knowledge_added",
+        clean_source,
+        f"{len(docs)} chunks ({clean_category}, embed={embed_spec['provider']})",
+    )
+    return {
+        "source": clean_source,
+        "category": clean_category,
+        "chunks_added": len(docs),
+        "embedding_provider": embed_spec["provider"],
+    }
 
 
 @router.delete("/knowledge")

@@ -230,10 +230,8 @@ async def analyze_lab_report(
         genai.configure(api_key=settings.GEMINI_API_KEY)
         # Use a supported vision-capable model from the available list
         model_candidates = [
-              "models/gemini-2.0-flash",
-              "models/gemini-2.0-flash-lite",
-              "models/gemini-1.5-flash",
-              "models/gemini-1.5-flash-latest",
+            "models/gemini-2.5-flash",
+            "models/gemini-2.5-flash-lite",
         ]
 
         mime_type, file_b64 = _prepare_gemini_input(file_bytes, file.content_type)
@@ -396,10 +394,8 @@ async def analyze_prescription(
 
         genai.configure(api_key=settings.GEMINI_API_KEY)
         model_candidates = [
-            "models/gemini-2.0-flash",
-            "models/gemini-2.0-flash-lite",
-            "models/gemini-1.5-flash",
-            "models/gemini-1.5-flash-latest",
+            "models/gemini-2.5-flash",
+            "models/gemini-2.5-flash-lite",
         ]
 
         mime_type, file_b64 = _prepare_gemini_input(file_bytes, file.content_type)

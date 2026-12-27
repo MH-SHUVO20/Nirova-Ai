@@ -149,38 +149,68 @@ async def stream_llm_response(messages: list) -> AsyncGenerator[str, None]:
     yield _normalize_response(_rule_based_response(messages))
 
 
+_GROQ_CHAT_MODELS = [
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+]
+
+
 async def _groq_complete(messages: list) -> str:
     client = _get_groq_client()
-    completion = await client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
-        messages=messages,
-        max_tokens=1024,
-        temperature=0.3,
-    )
-    return completion.choices[0].message.content or ""
+    last_error = None
+    for model_name in _GROQ_CHAT_MODELS:
+        try:
+            completion = await client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                max_tokens=1024,
+                temperature=0.3,
+            )
+            content = completion.choices[0].message.content or ""
+            if content:
+                return content
+        except Exception as exc:
+            last_error = exc
+            log.warning(f"Groq model {model_name} failed: {exc}")
+    if last_error:
+        raise last_error
+    raise RuntimeError("All Groq chat models returned empty responses")
 
 
 async def _groq_stream(messages: list) -> AsyncGenerator[str, None]:
     client = _get_groq_client()
-    stream = await client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
-        messages=messages,
-        max_tokens=1024,
-        temperature=0.3,
-        stream=True,
-    )
-    async for chunk in stream:
-        token = chunk.choices[0].delta.content
-        if token:
-            yield token
+    last_error = None
+    for model_name in _GROQ_CHAT_MODELS:
+        yielded_any = False
+        try:
+            stream = await client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                max_tokens=1024,
+                temperature=0.3,
+                stream=True,
+            )
+            async for chunk in stream:
+                token = chunk.choices[0].delta.content
+                if token:
+                    yielded_any = True
+                    yield token
+            if yielded_any:
+                return
+        except Exception as exc:
+            last_error = exc
+            log.warning(f"Groq stream model {model_name} failed: {exc}")
+            if yielded_any:
+                raise
+    if last_error:
+        raise last_error
+    raise RuntimeError("All Groq stream models returned empty responses")
 
 
 # Gemini model candidates for chat completion (shared pattern with vision)
 _GEMINI_CHAT_MODELS = [
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
-    "gemini-1.5-flash",
-    "gemini-1.5-flash-latest",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
 ]
 
 

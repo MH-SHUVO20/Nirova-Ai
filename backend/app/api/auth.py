@@ -20,6 +20,7 @@ import ssl
 import logging
 from urllib.parse import quote_plus
 from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 log = logging.getLogger(__name__)
@@ -83,10 +84,14 @@ def _send_reset_email(recipient: str, token: str, expires_at: datetime, reset_li
         return False
 
     expires_label = expires_at.strftime("%b %d, %Y at %H:%M UTC")
+    sender_domain = settings.SMTP_FROM_EMAIL.split("@", 1)[-1] if "@" in settings.SMTP_FROM_EMAIL else None
     msg = EmailMessage()
     msg["Subject"] = "Reset your NirovaAI password"
     msg["From"] = f"NirovaAI <{settings.SMTP_FROM_EMAIL}>"
+    msg["Reply-To"] = settings.SMTP_FROM_EMAIL
     msg["To"] = recipient
+    msg["Date"] = formatdate(localtime=False)
+    msg["Message-ID"] = make_msgid(domain=sender_domain)
     msg.set_content(
         "You requested to reset your NirovaAI password.\n\n"
         f"Open this link to choose a new password:\n{reset_link}\n\n"

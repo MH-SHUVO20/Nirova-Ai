@@ -74,33 +74,57 @@ jobs:
 
   # ── Deploy ──────────────────────────────────────────────────
   deploy:
-    name: Deploy to Production
+    name: Deploy to Production (EC2)
     runs-on: ubuntu-latest
     needs: [build-and-push]
     environment:
       name: production
-      url: https://nirovaai.app
+      url: https://api.nirovaai.app
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      # ── Webhook deploy (Render, Railway, etc.) ────────────
-      - name: Trigger deployment webhook
-        if: ${{ env.DEPLOY_WEBHOOK_URL != '' }}
+      # ── SSH Deploy to AWS EC2 ───────────────────────────────
+      - name: Pull & restart backend on EC2
         env:
-          DEPLOY_WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
         run: |
-          curl -X POST "$DEPLOY_WEBHOOK_URL" \
-            -H "Content-Type: application/json" \
-            -d '{
-              "ref": "${{ github.sha }}",
-              "image": "${{ env.IMAGE_NAME }}:latest",
-              "timestamp": "'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"
-            }'
-        continue-on-error: true
+          if [ -z "$EC2_HOST" ] || [ -z "$EC2_SSH_KEY" ]; then
+            echo "⚠️ EC2_HOST or EC2_SSH_KEY secret not set — skipping automatic EC2 deploy."
+            exit 0
+          fi
 
-      # ── Deployment Summary ────────────────────────────────
+          USER_NAME="${EC2_USER:-ubuntu}"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2_key.pem
+          chmod 600 ~/.ssh/ec2_key.pem
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+          ssh -i ~/.ssh/ec2_key.pem -o StrictHostKeyChecking=yes "${USER_NAME}@${EC2_HOST}" "bash -se" <<'EOF'
+            set -e
+            sudo docker pull mhshuvo20/nirova-backend:latest
+            sudo docker rm -f nirovaai-backend || true
+            sudo docker run -d --name nirovaai-backend --restart unless-stopped \
+              -p 127.0.0.1:8000:8000 \
+              --env-file ~/nirova/.env \
+              mhshuvo20/nirova-backend:latest \
+              uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+            sudo docker image prune -f
+            sleep 10
+            curl -sf http://127.0.0.1:8000/health
+            echo ""
+          EOF
+
+          rm -f ~/.ssh/ec2_key.pem
+
+      # ── Verify public HTTPS health ──────────────────────────
+      - name: Verify live API health
+        run: |
+          curl -sf --retry 5 --retry-delay 5 https://api.nirovaai.app/health
+          echo ""
+
+      # ── Deployment Summary ──────────────────────────────────
       - name: Deployment summary
         run: |
           echo "## 🚀 NirovaAI Deployment Summary" >> $GITHUB_STEP_SUMMARY

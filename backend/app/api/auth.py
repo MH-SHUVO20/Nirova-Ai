@@ -15,16 +15,22 @@ from app.core.redis_client import is_rate_limited
 from datetime import datetime, timedelta, timezone
 import secrets
 import hashlib
+import hmac
 import smtplib
 import ssl
 import logging
-from urllib.parse import quote_plus
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 log = logging.getLogger(__name__)
 RATE_LIMIT_WINDOW_SECONDS = 3600
+PASSWORD_RESET_OTP_EXPIRE_MINUTES = 10
+PASSWORD_RESET_MAX_ATTEMPTS = 5
+
+
+def _hash_reset_otp(email: str, otp: str) -> str:
+    return hashlib.sha256(f"{email}:{otp}".encode()).hexdigest()
 
 
 def _client_ip(request: Request) -> str:
@@ -79,56 +85,51 @@ def _set_auth_cookie(response: JSONResponse, token: str, request: Request | None
     )
 
 
-def _send_reset_email(recipient: str, token: str, expires_at: datetime, reset_link: str) -> bool:
+def _send_reset_email(recipient: str, otp: str, expires_at: datetime) -> bool:
     if not _smtp_ready():
         return False
 
     expires_label = expires_at.strftime("%b %d, %Y at %H:%M UTC")
+    spaced_otp = f"{otp[:3]} {otp[3:]}"
     sender_domain = settings.SMTP_FROM_EMAIL.split("@", 1)[-1] if "@" in settings.SMTP_FROM_EMAIL else None
     msg = EmailMessage()
-    msg["Subject"] = "Reset your NirovaAI password"
+    msg["Subject"] = f"{otp} is your NirovaAI verification code"
     msg["From"] = f"NirovaAI <{settings.SMTP_FROM_EMAIL}>"
     msg["Reply-To"] = settings.SMTP_FROM_EMAIL
     msg["To"] = recipient
     msg["Date"] = formatdate(localtime=False)
     msg["Message-ID"] = make_msgid(domain=sender_domain)
     msg.set_content(
-        "You requested to reset your NirovaAI password.\n\n"
-        f"Open this link to choose a new password:\n{reset_link}\n\n"
-        f"This link expires on {expires_label}.\n\n"
-        "If you did not request this, you can safely ignore this email — your password will not change."
+        "Your NirovaAI password reset verification code is:\n\n"
+        f"{spaced_otp}\n\n"
+        f"This code expires on {expires_label} (10 minutes).\n"
+        "For your security, never share this code with anyone.\n\n"
+        "If you did not request a password reset, you can safely ignore this email."
     )
     msg.add_alternative(
         f"""<!DOCTYPE html>
 <html lang="en">
   <body style="margin:0;padding:24px;background:#f4f7f8;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#111827;">
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:520px;margin:0 auto;background:#ffffff;border-radius:16px;border:1px solid #e5e7eb;overflow:hidden;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:480px;margin:0 auto;background:#ffffff;border-radius:16px;border:1px solid #e5e7eb;overflow:hidden;">
       <tr>
-        <td style="padding:24px 32px;background:#0d9488;color:#ffffff;">
+        <td style="padding:20px 28px;background:#0d9488;color:#ffffff;">
           <strong style="font-size:20px;letter-spacing:-0.01em;">NirovaAI</strong>
         </td>
       </tr>
       <tr>
-        <td style="padding:32px;">
-          <h1 style="margin:0 0 12px;font-size:22px;color:#0f172a;">Reset your password</h1>
-          <p style="margin:0 0 24px;font-size:15px;line-height:1.6;color:#475569;">
-            We received a request to reset the password for your NirovaAI account. Click the button below to choose a new password.
+        <td style="padding:32px 28px;">
+          <h1 style="margin:0 0 10px;font-size:22px;color:#0f172a;">Password reset code</h1>
+          <p style="margin:0 0 22px;font-size:15px;line-height:1.6;color:#475569;">
+            Enter the verification code below in NirovaAI to reset your password:
           </p>
-          <p style="margin:0 0 24px;">
-            <a href="{reset_link}" style="display:inline-block;padding:12px 24px;background:#0d9488;color:#ffffff;text-decoration:none;font-weight:600;font-size:15px;border-radius:10px;">
-              Reset Password
-            </a>
-          </p>
+          <div style="margin:0 0 22px;padding:18px;background:#f0fdfa;border:1px solid #99f6e4;border-radius:12px;text-align:center;">
+            <span style="font-family:'SFMono-Regular',Consolas,'Liberation Mono',Menlo,monospace;font-size:32px;font-weight:700;letter-spacing:0.22em;color:#0f766e;">{spaced_otp}</span>
+          </div>
           <p style="margin:0 0 8px;font-size:13px;line-height:1.5;color:#64748b;">
-            This link expires on <strong>{expires_label}</strong>.
+            This code expires in <strong>10 minutes</strong> ({expires_label}).
           </p>
           <p style="margin:0;font-size:13px;line-height:1.5;color:#64748b;">
-            If you didn&apos;t request a password reset, you can safely ignore this email — your account remains secure.
-          </p>
-          <hr style="border:none;border-top:1px solid #e5e7eb;margin:24px 0;" />
-          <p style="margin:0;font-size:12px;line-height:1.5;color:#94a3b8;word-break:break-all;">
-            If the button doesn&apos;t work, copy and paste this link into your browser:<br />
-            <a href="{reset_link}" style="color:#0d9488;">{reset_link}</a>
+            Never share this code with anyone. If you didn&apos;t request a password reset, you can safely ignore this email.
           </p>
         </td>
       </tr>
@@ -172,7 +173,9 @@ class ForgotPasswordRequest(BaseModel):
 
 
 class ResetPasswordRequest(BaseModel):
-    token: str
+    email: EmailStr
+    token: str = ""
+    code: str | None = None
     new_password: str
 
 
@@ -378,16 +381,14 @@ async def get_my_profile(current_user: dict = Depends(get_current_user)):
 @router.post("/forgot-password", response_model=ForgotPasswordResponse)
 async def forgot_password(data: ForgotPasswordRequest, request: Request):
     """
-    Request a password reset token.
-    In production this token should be sent by email/SMS.
-    For local development we return a preview token when DEBUG=true.
+    Request a 6-digit password reset OTP sent via email.
+    In local development (DEBUG=true), also returns the code as preview.
     """
     normalized_email = _normalize_email(data.email)
-    email_key = normalized_email
     ip_key = _client_ip(request)
 
     limited_email = await is_rate_limited(
-        f"rl:forgot:email:{email_key}",
+        f"rl:forgot:email:{normalized_email}",
         settings.FORGOT_PASSWORD_EMAIL_LIMIT_PER_HOUR,
         RATE_LIMIT_WINDOW_SECONDS,
     )
@@ -405,75 +406,51 @@ async def forgot_password(data: ForgotPasswordRequest, request: Request):
     user = await users().find_one({"email": normalized_email})
     if not user:
         return ForgotPasswordResponse(
-            message="If an account exists for this email, a password reset link has been generated."
+            message="If an account exists for this email, a 6-digit verification code has been sent.",
+            verification_method="otp",
         )
 
-    raw_token = secrets.token_urlsafe(32)
-    token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
-    expires_at = datetime.now(timezone.utc) + timedelta(minutes=settings.PASSWORD_RESET_EXPIRE_MINUTES)
+    otp = f"{secrets.randbelow(1_000_000):06d}"
+    otp_hash = _hash_reset_otp(normalized_email, otp)
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=PASSWORD_RESET_OTP_EXPIRE_MINUTES)
 
     await users().update_one(
         {"_id": user["_id"]},
         {
             "$set": {
-                "password_reset_token_hash": token_hash,
+                "password_reset_otp_hash": otp_hash,
                 "password_reset_expires_at": expires_at,
+                "password_reset_attempts": 0,
                 "password_reset_requested_at": datetime.now(timezone.utc),
-            }
-        }
+            },
+            "$unset": {
+                "password_reset_token_hash": "",
+            },
+        },
     )
 
-    reset_link = (
-        f"{settings.FRONTEND_URL.rstrip('/')}{settings.PASSWORD_RESET_PATH}"
-        f"?token={quote_plus(raw_token)}&email={quote_plus(normalized_email)}"
-    )
-
-    sent = _send_reset_email(normalized_email, raw_token, expires_at, reset_link)
+    sent = _send_reset_email(normalized_email, otp, expires_at)
 
     preview_enabled = settings.ENABLE_RESET_TOKEN_PREVIEW or settings.DEBUG
-    preview_token = raw_token if preview_enabled else None
-    preview_link = reset_link if preview_enabled else None
+    preview_token = otp if preview_enabled else None
 
     if sent:
         return ForgotPasswordResponse(
-            message="Password reset instructions were sent to your email.",
-            verification_method="email",
+            message="We sent a 6-digit verification code to your email.",
+            verification_method="otp",
             reset_token_preview=preview_token,
-            reset_link_preview=preview_link,
         )
 
-    # Production-safe fallback when SMTP is unavailable:
-    # allow returning reset token only if explicit KBA fallback is enabled and identity fields match.
-    if settings.ALLOW_PASSWORD_RESET_KBA_FALLBACK:
-        district_input = (data.district or "").strip().lower()
-        user_district = str(user.get("district", "")).strip().lower()
-        district_match = bool(district_input) and district_input == user_district
-        age_input = data.age
-        user_age = user.get("age")
-        age_match = isinstance(age_input, int) and isinstance(user_age, int) and age_input == user_age
-
-        if district_match and age_match:
-            # SECURITY: Never return the raw token in the API response.
-            # In KBA mode, mark the token as verified and let the user proceed
-            # to the reset-password form via the link only.
-            return ForgotPasswordResponse(
-                message="Identity verified. Check your email or use the password reset page.",
-                verification_method="kba",
-                reset_token_preview=preview_token,
-                reset_link_preview=preview_link,
-            )
-
     return ForgotPasswordResponse(
-        message="Password reset requested. Email is unavailable; provide account age and district for fallback verification.",
+        message="Email delivery is temporarily unavailable. Please try again later.",
         verification_method="unavailable",
         reset_token_preview=preview_token,
-        reset_link_preview=preview_link,
     )
 
 
 @router.post("/reset-password")
 async def reset_password(data: ResetPasswordRequest, request: Request):
-    """Reset account password using the password reset token."""
+    """Reset account password using email + 6-digit OTP code."""
     ip_key = _client_ip(request)
     limited_ip = await is_rate_limited(
         f"rl:reset:ip:{ip_key}",
@@ -486,41 +463,108 @@ async def reset_password(data: ResetPasswordRequest, request: Request):
             detail="Too many reset attempts. Please try again later.",
         )
 
-    if len(data.new_password) < 8:
-        raise HTTPException(status_code=400, detail="New password must be at least 8 characters")
-
-    token_hash = hashlib.sha256(data.token.encode()).hexdigest()
-    limited_token = await is_rate_limited(
-        f"rl:reset:token:{token_hash}",
+    normalized_email = _normalize_email(data.email)
+    limited_email = await is_rate_limited(
+        f"rl:reset:email:{normalized_email}",
         settings.RESET_PASSWORD_TOKEN_LIMIT_PER_HOUR,
         RATE_LIMIT_WINDOW_SECONDS,
     )
-    if limited_token:
+    if limited_email:
         raise HTTPException(
             status_code=429,
-            detail="Too many attempts for this reset token. Please request a new reset email.",
+            detail="Too many attempts for this account. Please try again later.",
         )
 
-    user = await users().find_one({"password_reset_token_hash": token_hash})
-    if not user:
-        raise HTTPException(status_code=400, detail="Invalid or expired reset token")
+    raw_code = (data.code if data.code is not None else data.token) or ""
+    clean_code = "".join(raw_code.split())
+    if len(clean_code) != 6 or not clean_code.isdigit():
+        raise HTTPException(status_code=400, detail="Please enter a valid 6-digit code.")
 
-    expires_at = user.get("password_reset_expires_at")
+    if len(data.new_password) < 8:
+        raise HTTPException(status_code=400, detail="New password must be at least 8 characters.")
+
+    user = await users().find_one({"email": normalized_email})
+    stored_hash = user.get("password_reset_otp_hash") if user else None
+    expires_at = user.get("password_reset_expires_at") if user else None
+
+    if not user or not stored_hash or not expires_at:
+        raise HTTPException(status_code=400, detail="Invalid or expired verification code. Please request a new one.")
+
     if isinstance(expires_at, datetime) and expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
-    if not expires_at or expires_at < datetime.now(timezone.utc):
-        raise HTTPException(status_code=400, detail="Reset token has expired")
+    if expires_at < datetime.now(timezone.utc):
+        await users().update_one(
+            {"_id": user["_id"]},
+            {
+                "$unset": {
+                    "password_reset_otp_hash": "",
+                    "password_reset_token_hash": "",
+                    "password_reset_expires_at": "",
+                    "password_reset_attempts": "",
+                    "password_reset_requested_at": "",
+                }
+            },
+        )
+        raise HTTPException(status_code=400, detail="This verification code has expired. Please request a new one.")
+
+    attempts = int(user.get("password_reset_attempts", 0))
+    if attempts >= PASSWORD_RESET_MAX_ATTEMPTS:
+        await users().update_one(
+            {"_id": user["_id"]},
+            {
+                "$unset": {
+                    "password_reset_otp_hash": "",
+                    "password_reset_token_hash": "",
+                    "password_reset_expires_at": "",
+                    "password_reset_attempts": "",
+                    "password_reset_requested_at": "",
+                }
+            },
+        )
+        raise HTTPException(status_code=429, detail="Too many wrong attempts. Please request a new code.")
+
+    candidate_hash = _hash_reset_otp(normalized_email, clean_code)
+    if not hmac.compare_digest(candidate_hash, stored_hash):
+        new_attempts = attempts + 1
+        if new_attempts >= PASSWORD_RESET_MAX_ATTEMPTS:
+            await users().update_one(
+                {"_id": user["_id"]},
+                {
+                    "$unset": {
+                        "password_reset_otp_hash": "",
+                        "password_reset_token_hash": "",
+                        "password_reset_expires_at": "",
+                        "password_reset_attempts": "",
+                        "password_reset_requested_at": "",
+                    }
+                },
+            )
+            raise HTTPException(
+                status_code=429,
+                detail="Too many wrong attempts. This code has been invalidated — please request a new one.",
+            )
+        await users().update_one(
+            {"_id": user["_id"]},
+            {"$set": {"password_reset_attempts": new_attempts}},
+        )
+        remaining = PASSWORD_RESET_MAX_ATTEMPTS - new_attempts
+        raise HTTPException(
+            status_code=400,
+            detail=f"Incorrect code. {remaining} {'attempt' if remaining == 1 else 'attempts'} left.",
+        )
 
     await users().update_one(
         {"_id": user["_id"]},
         {
             "$set": {"hashed_password": hash_password(data.new_password)},
             "$unset": {
+                "password_reset_otp_hash": "",
                 "password_reset_token_hash": "",
                 "password_reset_expires_at": "",
+                "password_reset_attempts": "",
                 "password_reset_requested_at": "",
             },
-        }
+        },
     )
 
     return {"message": "Password reset successful. Please log in with your new password."}

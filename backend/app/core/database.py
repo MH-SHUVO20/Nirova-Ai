@@ -152,6 +152,12 @@ async def setup_indexes():
             IndexModel([("created_at", ASCENDING)], expireAfterSeconds=14 * 24 * 3600),
         ])
 
+        # Admin audit logs: auto-expire after 30 days
+        await db.admin_audit_logs.create_indexes([
+            IndexModel([("created_at", DESCENDING)]),
+            IndexModel([("created_at", ASCENDING)], expireAfterSeconds=30 * 24 * 3600),
+        ])
+
         log.info("Database indexes created")
 
     except Exception as e:
@@ -205,3 +211,7 @@ def symptom_analyses():
 
 def llm_logs():
     return get_db().llm_logs
+
+
+def admin_audit_logs():
+    return get_db().admin_audit_logs

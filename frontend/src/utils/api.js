@@ -172,10 +172,18 @@ export const adminAPI = {
   logout: () => api.post('/admin/logout'),
   me: () => api.get('/admin/me'),
   overview: () => api.get('/admin/overview'),
+  users: ({ q = '', status = 'all', limit = 50, skip = 0 } = {}) =>
+    api.get(`/admin/users?q=${encodeURIComponent(q)}&status=${encodeURIComponent(status)}&limit=${limit}&skip=${skip}`),
+  userDetail: (id) => api.get(`/admin/users/${encodeURIComponent(id)}`),
+  setUserStatus: (id, is_disabled) => api.patch(`/admin/users/${encodeURIComponent(id)}/status`, { is_disabled }),
+  deleteUser: (id) => api.delete(`/admin/users/${encodeURIComponent(id)}`),
   llmLogs: ({ provider = 'all', status = 'all', limit = 100 } = {}) =>
     api.get(`/admin/llm-logs?provider=${encodeURIComponent(provider)}&status=${encodeURIComponent(status)}&limit=${limit}`),
+  clearLlmLogs: () => api.delete('/admin/llm-logs'),
   chatLogs: ({ q = '', agentMode = 'all', limit = 50 } = {}) =>
     api.get(`/admin/chat-logs?q=${encodeURIComponent(q)}&agent_mode=${encodeURIComponent(agentMode)}&limit=${limit}`),
+  deleteChat: (sessionId) => api.delete(`/admin/chat-logs/${encodeURIComponent(sessionId)}`),
+  auditLogs: (limit = 50) => api.get(`/admin/audit-logs?limit=${limit}`),
   resetProviders: () => api.post('/admin/providers/reset'),
   testProviders: () => api.post('/admin/providers/test', {}, { timeout: 60000 }),
 }

@@ -328,6 +328,12 @@ async def login(data: LoginRequest, request: Request):
             detail="Invalid email or password"
         )
 
+    if user.get("is_disabled"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This account has been disabled by an administrator."
+        )
+
     user_id = str(user["_id"])
     response = JSONResponse({
         "message": "Login successful",

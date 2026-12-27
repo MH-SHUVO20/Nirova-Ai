@@ -5,6 +5,7 @@ Isolated from patient authentication:
 - Uses dedicated ADMIN_EMAIL / ADMIN_PASSWORD from environment (fails closed if unset)
 - Issues a separate HttpOnly cookie (admin_token) with audience 'nirovaai-admin'
 - Rate-limited login with constant-time credential verification
+- Full user management, LLM diagnostics, chat logs, and admin audit trail
 """
 
 from __future__ import annotations
@@ -14,6 +15,8 @@ import hmac
 import logging
 import uuid
 
+from bson import ObjectId
+from bson.errors import InvalidId
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from jose import JWTError, jwt
@@ -27,7 +30,16 @@ from app.ai.llm_router import (
 )
 from app.core import redis_client as redis_mod
 from app.core.config import settings
-from app.core.database import chat_sessions, llm_logs, users
+from app.core.database import (
+    admin_audit_logs,
+    alerts,
+    chat_sessions,
+    llm_logs,
+    symptom_analyses,
+    symptom_logs,
+    users,
+    vision_analyses,
+)
 from app.core.redis_client import blacklist_token, is_rate_limited, is_token_blacklisted
 
 log = logging.getLogger(__name__)
@@ -39,6 +51,10 @@ RATE_LIMIT_WINDOW_SECONDS = 3600
 class AdminLoginRequest(BaseModel):
     email: EmailStr
     password: str
+
+
+class AdminUserStatusRequest(BaseModel):
+    is_disabled: bool
 
 
 def _client_ip(request: Request) -> str:
@@ -126,6 +142,28 @@ def _iso(value) -> str | None:
     return str(value)
 
 
+def _parse_object_id(raw_id: str, label: str = "ID") -> ObjectId:
+    try:
+        return ObjectId(raw_id)
+    except (InvalidId, TypeError):
+        raise HTTPException(status_code=400, detail=f"Invalid {label}.")
+
+
+async def _record_audit(admin_email: str, action: str, target: str = "", details: str = "") -> None:
+    try:
+        await admin_audit_logs().insert_one({
+            "admin_email": admin_email,
+            "action": action,
+            "target": target,
+            "details": details[:300],
+            "created_at": datetime.now(timezone.utc),
+        })
+    except Exception:
+        pass
+
+
+# ── Auth Endpoints ────────────────────────────────────────────
+
 @router.post("/login")
 async def admin_login(data: AdminLoginRequest, request: Request):
     """Sign in to the dedicated Admin Panel using ADMIN_EMAIL / ADMIN_PASSWORD."""
@@ -158,6 +196,8 @@ async def admin_login(data: AdminLoginRequest, request: Request):
         )
 
     token = _create_admin_token(configured_email)
+    await _record_audit(configured_email, "admin_login", ip_key, "Signed in to Admin Console")
+
     response = JSONResponse({"email": configured_email, "role": "admin", "message": "Signed in"})
     response.set_cookie(
         key=settings.ADMIN_COOKIE_NAME,
@@ -201,26 +241,42 @@ async def admin_me(admin: dict = Depends(require_admin)):
     return {"email": admin["email"], "role": "admin"}
 
 
+# ── Overview & Platform KPIs ──────────────────────────────────
+
 @router.get("/overview")
 async def admin_overview(
     request: Request,
     _: dict = Depends(require_admin),
 ):
-    """System health, LLM provider status, and 24-hour usage/error summary."""
+    """System health, user/activity counts, LLM provider status, and 24h KPIs."""
     mongo_ok = bool(getattr(request.app.state, "mongo_connected", False))
     redis_ok = redis_mod._redis is not None
 
-    since_24h = datetime.now(timezone.utc) - timedelta(hours=24)
+    now = datetime.now(timezone.utc)
+    since_24h = now - timedelta(hours=24)
+    since_7d = now - timedelta(days=7)
+
+    total_users = 0
+    disabled_users = 0
+    new_users_7d = 0
+    total_chats = 0
+    total_symptoms = 0
+    total_vision = 0
+    total_alerts = 0
     total_24h = 0
     errors_24h = 0
     fallbacks_24h = 0
     avg_ms_24h = 0
-    total_chats = 0
-    total_users = 0
 
     try:
         total_users = await users().count_documents({})
+        disabled_users = await users().count_documents({"is_disabled": True})
+        new_users_7d = await users().count_documents({"created_at": {"$gte": since_7d}})
         total_chats = await chat_sessions().count_documents({})
+        total_symptoms = await symptom_logs().count_documents({})
+        total_vision = await vision_analyses().count_documents({})
+        total_alerts = await alerts().count_documents({"resolved": False})
+
         pipeline = [
             {"$match": {"created_at": {"$gte": since_24h}}},
             {
@@ -254,7 +310,13 @@ async def admin_overview(
             "mongo_connected": mongo_ok,
             "redis_connected": redis_ok,
             "total_users": total_users,
+            "active_users": max(0, total_users - disabled_users),
+            "disabled_users": disabled_users,
+            "new_users_7d": new_users_7d,
             "total_chat_sessions": total_chats,
+            "total_symptom_logs": total_symptoms,
+            "total_vision_analyses": total_vision,
+            "unresolved_alerts": total_alerts,
             "smtp_configured": bool(
                 settings.SMTP_HOST
                 and settings.SMTP_USERNAME
@@ -274,6 +336,186 @@ async def admin_overview(
         "llm": get_llm_status(),
     }
 
+
+# ── User Management ───────────────────────────────────────────
+
+@router.get("/users")
+async def admin_list_users(
+    q: str = Query(""),
+    status_filter: str = Query("all", alias="status"),
+    limit: int = Query(50, ge=1, le=200),
+    skip: int = Query(0, ge=0),
+    _: dict = Depends(require_admin),
+):
+    """List platform users with activity counts (never returns password/reset hashes)."""
+    query: dict = {}
+    if status_filter == "disabled":
+        query["is_disabled"] = True
+    elif status_filter == "active":
+        query["is_disabled"] = {"$ne": True}
+
+    needle = (q or "").strip()
+    if needle:
+        query["$or"] = [
+            {"email": {"$regex": needle, "$options": "i"}},
+            {"name": {"$regex": needle, "$options": "i"}},
+            {"district": {"$regex": needle, "$options": "i"}},
+        ]
+
+    projection = {
+        "hashed_password": 0,
+        "password_reset_otp_hash": 0,
+        "password_reset_token_hash": 0,
+        "password_reset_expires_at": 0,
+        "password_reset_attempts": 0,
+    }
+
+    total = await users().count_documents(query)
+    raw_users = [doc async for doc in users().find(query, projection).sort("created_at", -1).skip(skip).limit(limit)]
+
+    # Aggregate counts per user_id in a single round-trip per collection
+    async def _counts_by_user(col):
+        out: dict[str, int] = {}
+        try:
+            async for row in col.aggregate([{"$group": {"_id": "$user_id", "n": {"$sum": 1}}}]):
+                out[str(row["_id"])] = int(row["n"])
+        except Exception:
+            pass
+        return out
+
+    sym_counts = await _counts_by_user(symptom_logs())
+    chat_counts = await _counts_by_user(chat_sessions())
+    vis_counts = await _counts_by_user(vision_analyses())
+
+    items = []
+    for u in raw_users:
+        uid = str(u["_id"])
+        items.append({
+            "id": uid,
+            "name": u.get("name") or "",
+            "email": u.get("email") or "",
+            "age": u.get("age"),
+            "district": u.get("district") or "",
+            "language": u.get("language") or "en",
+            "is_disabled": bool(u.get("is_disabled", False)),
+            "created_at": _iso(u.get("created_at")),
+            "symptom_count": sym_counts.get(uid, 0),
+            "chat_count": chat_counts.get(uid, 0),
+            "vision_count": vis_counts.get(uid, 0),
+        })
+
+    return {"total": total, "count": len(items), "users": items}
+
+
+@router.get("/users/{user_id}")
+async def admin_get_user(user_id: str, _: dict = Depends(require_admin)):
+    """Get detailed profile and recent activity for one user."""
+    oid = _parse_object_id(user_id, "user ID")
+    user = await users().find_one(
+        {"_id": oid},
+        {
+            "hashed_password": 0,
+            "password_reset_otp_hash": 0,
+            "password_reset_token_hash": 0,
+        },
+    )
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    uid_filter = {"$in": [oid, user_id]}
+    recent_symptoms = []
+    async for doc in symptom_logs().find({"user_id": uid_filter}).sort("created_at", -1).limit(5):
+        recent_symptoms.append({
+            "id": str(doc["_id"]),
+            "symptoms": doc.get("symptoms") or [],
+            "predicted_disease": doc.get("predicted_disease") or doc.get("prediction") or "",
+            "created_at": _iso(doc.get("created_at") or doc.get("date")),
+        })
+
+    recent_chats = []
+    async for doc in chat_sessions().find({"user_id": uid_filter}).sort("updated_at", -1).limit(5):
+        msgs = doc.get("messages") or []
+        last_user = ""
+        for m in reversed(msgs):
+            if (m.get("role") or "").lower() == "user":
+                last_user = str(m.get("content") or "")[:160]
+                break
+        recent_chats.append({
+            "session_id": str(doc["_id"]),
+            "agent_mode": doc.get("agent_mode") or "chat",
+            "message_count": len(msgs),
+            "preview": last_user,
+            "updated_at": _iso(doc.get("updated_at") or doc.get("created_at")),
+        })
+
+    recent_vision = []
+    async for doc in vision_analyses().find({"user_id": uid_filter}).sort("created_at", -1).limit(5):
+        recent_vision.append({
+            "id": str(doc["_id"]),
+            "analysis_type": doc.get("analysis_type") or "",
+            "created_at": _iso(doc.get("created_at")),
+        })
+
+    return {
+        "user": {
+            "id": str(user["_id"]),
+            "name": user.get("name") or "",
+            "email": user.get("email") or "",
+            "age": user.get("age"),
+            "district": user.get("district") or "",
+            "language": user.get("language") or "en",
+            "is_disabled": bool(user.get("is_disabled", False)),
+            "created_at": _iso(user.get("created_at")),
+        },
+        "recent_symptoms": recent_symptoms,
+        "recent_chats": recent_chats,
+        "recent_vision": recent_vision,
+    }
+
+
+@router.patch("/users/{user_id}/status")
+async def admin_update_user_status(
+    user_id: str,
+    data: AdminUserStatusRequest,
+    admin: dict = Depends(require_admin),
+):
+    """Enable or disable a user account."""
+    oid = _parse_object_id(user_id, "user ID")
+    user = await users().find_one({"_id": oid}, {"email": 1})
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    await users().update_one({"_id": oid}, {"$set": {"is_disabled": data.is_disabled}})
+    action = "user_disabled" if data.is_disabled else "user_enabled"
+    await _record_audit(admin["email"], action, user.get("email", user_id), f"is_disabled={data.is_disabled}")
+    return {
+        "id": user_id,
+        "is_disabled": data.is_disabled,
+        "message": "User disabled." if data.is_disabled else "User re-enabled.",
+    }
+
+
+@router.delete("/users/{user_id}")
+async def admin_delete_user(user_id: str, admin: dict = Depends(require_admin)):
+    """Delete a user and all associated health/chat records."""
+    oid = _parse_object_id(user_id, "user ID")
+    user = await users().find_one({"_id": oid}, {"email": 1})
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    uid_filter = {"$in": [oid, user_id]}
+    await symptom_logs().delete_many({"user_id": uid_filter})
+    await symptom_analyses().delete_many({"user_id": uid_filter})
+    await chat_sessions().delete_many({"user_id": uid_filter})
+    await alerts().delete_many({"user_id": uid_filter})
+    await vision_analyses().delete_many({"user_id": uid_filter})
+    await users().delete_one({"_id": oid})
+
+    await _record_audit(admin["email"], "user_deleted", user.get("email", user_id), "Deleted user and associated data")
+    return {"message": f"Deleted user {user.get('email', user_id)} and related data."}
+
+
+# ── LLM Logs & Providers ──────────────────────────────────────
 
 @router.get("/llm-logs")
 async def admin_llm_logs(
@@ -314,6 +556,32 @@ async def admin_llm_logs(
 
     return {"source": source, "count": len(items), "logs": items}
 
+
+@router.delete("/llm-logs")
+async def admin_clear_llm_logs(admin: dict = Depends(require_admin)):
+    """Clear stored LLM telemetry logs."""
+    res = await llm_logs().delete_many({})
+    await _record_audit(admin["email"], "llm_logs_cleared", "llm_logs", f"deleted={res.deleted_count}")
+    return {"deleted": res.deleted_count, "message": f"Cleared {res.deleted_count} LLM log entries."}
+
+
+@router.post("/providers/reset")
+async def admin_reset_providers(admin: dict = Depends(require_admin)):
+    """Clear cooldowns on Groq, Gemini, and Hugging Face immediately."""
+    reset_provider_cooldowns()
+    await _record_audit(admin["email"], "providers_reset", "all", "Cleared LLM cooldowns")
+    return {"message": "All provider cooldowns cleared.", "llm": get_llm_status()}
+
+
+@router.post("/providers/test")
+async def admin_test_providers(admin: dict = Depends(require_admin)):
+    """Run live lightweight ping checks against all configured LLM providers."""
+    results = await probe_providers()
+    await _record_audit(admin["email"], "providers_probed", "all", "Ran live LLM provider probe")
+    return {"results": results, "llm": get_llm_status()}
+
+
+# ── Chat Logs ─────────────────────────────────────────────────
 
 @router.get("/chat-logs")
 async def admin_chat_logs(
@@ -379,15 +647,31 @@ async def admin_chat_logs(
     return {"count": len(sessions), "chats": sessions}
 
 
-@router.post("/providers/reset")
-async def admin_reset_providers(_: dict = Depends(require_admin)):
-    """Clear cooldowns on Groq, Gemini, and Hugging Face immediately."""
-    reset_provider_cooldowns()
-    return {"message": "All provider cooldowns cleared.", "llm": get_llm_status()}
+@router.delete("/chat-logs/{session_id}")
+async def admin_delete_chat_log(session_id: str, admin: dict = Depends(require_admin)):
+    """Delete a single chat session."""
+    oid = _parse_object_id(session_id, "session ID")
+    res = await chat_sessions().delete_one({"_id": oid})
+    if res.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Chat session not found.")
+    await _record_audit(admin["email"], "chat_deleted", session_id, "Deleted chat session")
+    return {"message": "Chat session deleted."}
 
 
-@router.post("/providers/test")
-async def admin_test_providers(_: dict = Depends(require_admin)):
-    """Run live lightweight ping checks against all configured LLM providers."""
-    results = await probe_providers()
-    return {"results": results, "llm": get_llm_status()}
+# ── Audit Trail ───────────────────────────────────────────────
+
+@router.get("/audit-logs")
+async def admin_get_audit_logs(
+    limit: int = Query(50, ge=1, le=200),
+    _: dict = Depends(require_admin),
+):
+    """Recent admin actions for accountability and debugging."""
+    items = []
+    try:
+        cursor = admin_audit_logs().find({}, {"_id": 0}).sort("created_at", -1).limit(limit)
+        async for doc in cursor:
+            doc["created_at"] = _iso(doc.get("created_at"))
+            items.append(doc)
+    except Exception as exc:
+        log.warning(f"Admin audit log fetch failed: {exc}")
+    return {"count": len(items), "logs": items}

@@ -118,4 +118,10 @@ async def get_current_user(
             detail="User account not found"
         )
 
+    if user.get("is_disabled"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This account has been disabled by an administrator."
+        )
+
     return user

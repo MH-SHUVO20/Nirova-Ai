@@ -240,7 +240,12 @@ python scripts/ingest_rag.py
 
 ---
 
-## 🚀 Deployment: Single Container on Azure
+## 🚀 Deployment Options
+
+| Option | Cost | Guide |
+|---|---|---|
+| **Cloudflare Pages + Cloud Run** (split) | Free tiers | [deploy/FREE_HOSTING.md](deploy/FREE_HOSTING.md) |
+| Single container on a VPS (Hostinger) | VPS price | [deploy/DEPLOYMENT.md](deploy/DEPLOYMENT.md) |
 
 NirovaAI ships as **one Docker container** serving everything on port 8000:
 

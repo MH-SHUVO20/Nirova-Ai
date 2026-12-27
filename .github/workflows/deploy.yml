@@ -67,7 +67,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            VITE_API_URL=${{ secrets.VITE_API_URL || 'https://api.nirovaai.app' }}
+            VITE_API_URL=${{ secrets.VITE_API_URL || '' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: true

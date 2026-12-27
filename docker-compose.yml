@@ -58,7 +58,8 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
       args:
-        VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
+        # Empty = same-origin /api via the nginx proxy. Set only for split hosting.
+        VITE_API_URL: ${VITE_API_URL:-}
     container_name: nirovaai_frontend
     ports:
       - "80:80"

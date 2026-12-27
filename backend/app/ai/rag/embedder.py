@@ -6,7 +6,6 @@ Runs locally — no API key needed, no cost.
 Supports both Bangla and English (multilingual model).
 """
 
-from sentence_transformers import SentenceTransformer
 from typing import List
 import logging
 
@@ -18,6 +17,10 @@ _model = None
 def load_embedder():
     """Load the multilingual embedding model"""
     global _model
+    # Imported lazily: torch/sentence-transformers add ~300MB RSS and slow
+    # cold starts, and are only needed when embeddings are actually enabled.
+    from sentence_transformers import SentenceTransformer
+
     log.info("Loading multilingual embedding model (~120MB, first time only)...")
     _model = SentenceTransformer("paraphrase-multilingual-MiniLM-L12-v2")
     log.info("✅ Embedder loaded — supports Bangla + English (384 dimensions)")

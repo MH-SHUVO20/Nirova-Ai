@@ -17,8 +17,8 @@ RUN npm ci --production=false
 # Copy source and build
 COPY . .
 
-# Accept API URL at build time
-ARG VITE_API_URL=http://localhost:8000
+# Accept API URL at build time (empty = same-origin /api via nginx proxy)
+ARG VITE_API_URL=
 ENV VITE_API_URL=${VITE_API_URL}
 
 RUN npm run build

@@ -1,7 +1,11 @@
 import axios from 'axios'
 import toast from 'react-hot-toast'
 
-const BASE_URL = '/api'
+// Same-origin '/api' by default (vite dev proxy, nginx, monolith image).
+// Set VITE_API_URL at build time for split hosting (e.g. Cloudflare Pages
+// frontend + Cloud Run backend) so the browser calls the backend origin.
+const API_ORIGIN = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '')
+const BASE_URL = API_ORIGIN ? `${API_ORIGIN}/api` : '/api'
 const isAuthEndpoint = (url = '') => {
   return typeof url === 'string' && url.startsWith('/auth/')
 }

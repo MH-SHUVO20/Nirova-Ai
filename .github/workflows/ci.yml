@@ -56,7 +56,17 @@ jobs:
           REDIS_URL: ""
 
       - name: Run unit tests
-        run: pytest tests/ -v --tb=short || echo "⚠️  No tests found — skipping"
+        run: |
+          set +e
+          pytest tests/ -v --tb=short
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ] && [ "$code" -ne 5 ]; then
+            exit "$code"
+          fi
+          if [ "$code" -eq 5 ]; then
+            echo "⚠️  No tests collected (exit 5) — skipping"
+          fi
         env:
           MONGODB_URI: ""
           SECRET_KEY: ci-test-secret-key-not-real-at-all

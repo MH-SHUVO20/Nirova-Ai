@@ -1,0 +1,127 @@
+# ─────────────────────────────────────────────────────────────
+# NirovaAI — Manual Production Rollback
+# Restores a previous Docker image tag (SHA or local :previous)
+# on AWS EC2 with --workers 1 and verifies /health.
+# ─────────────────────────────────────────────────────────────
+#
+# Required GitHub Secrets:
+#   EC2_HOST    — Public IP or hostname of the EC2 instance
+#   EC2_USER    — (Optional) SSH user on EC2 (defaults to ubuntu)
+#   EC2_SSH_KEY — SSH private key (.pem) for EC2 deploy access
+# ─────────────────────────────────────────────────────────────
+name: NirovaAI Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: 'Docker Hub SHA tag to restore, or "previous" for the last local image on EC2'
+        required: true
+        default: 'previous'
+        type: string
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: mhshuvo20/nirova-backend
+
+jobs:
+  rollback:
+    name: Rollback Production (EC2)
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://api.nirovaai.app
+
+    steps:
+      - name: Restore target image on EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          if [ -z "$EC2_HOST" ] || [ -z "$EC2_SSH_KEY" ]; then
+            echo "❌ EC2_HOST or EC2_SSH_KEY secret is missing — failing rollback."
+            exit 1
+          fi
+
+          # Pass via env and strictly allowlist tag characters to prevent shell injection.
+          if ! [[ "$IMAGE_TAG" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "❌ Invalid image_tag format: $IMAGE_TAG"
+            exit 1
+          fi
+
+          USER_NAME="${EC2_USER:-ubuntu}"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          trap 'rm -f ~/.ssh/ec2_key.pem' EXIT
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2_key.pem
+          chmod 600 ~/.ssh/ec2_key.pem
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+          ssh -i ~/.ssh/ec2_key.pem -o StrictHostKeyChecking=yes "${USER_NAME}@${EC2_HOST}" \
+            bash -s -- "$IMAGE_NAME" "$IMAGE_TAG" <<'EOF'
+            set -euo pipefail
+            IMAGE_NAME="$1"
+            IMAGE_TAG="$2"
+            TARGET_IMAGE="${IMAGE_NAME}:${IMAGE_TAG}"
+
+            if [ "$IMAGE_TAG" = "previous" ]; then
+              if ! sudo docker image inspect "${TARGET_IMAGE}" >/dev/null 2>&1; then
+                echo "❌ Local rollback image ${TARGET_IMAGE} not found on EC2. Specify a Docker Hub SHA tag instead."
+                exit 1
+              fi
+              echo "Rolling back to local image ${TARGET_IMAGE}..."
+            else
+              echo "Pulling rollback image ${TARGET_IMAGE}..."
+              sudo docker pull "${TARGET_IMAGE}"
+            fi
+
+            sudo docker rm -f nirovaai-backend || true
+            sudo docker run -d --name nirovaai-backend --restart unless-stopped \
+              -p 127.0.0.1:8000:8000 \
+              --env-file ~/nirova/.env \
+              "${TARGET_IMAGE}" \
+              uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+
+            echo "Waiting for /health (up to 60s)..."
+            HEALTHY=0
+            for i in $(seq 1 12); do
+              if curl -sf http://127.0.0.1:8000/health >/dev/null 2>&1; then
+                echo "✅ /health returned 200 on attempt ${i}/12"
+                curl -sf http://127.0.0.1:8000/health
+                echo ""
+                HEALTHY=1
+                break
+              fi
+              echo "Attempt ${i}/12 not healthy yet — retrying in 5s..."
+              sleep 5
+            done
+
+            if [ "$HEALTHY" -ne 1 ]; then
+              echo "❌ Rollback container failed /health after 60s. Recent logs:"
+              sudo docker logs --tail 60 nirovaai-backend || true
+              exit 1
+            fi
+          EOF
+
+      - name: Verify live API health
+        run: |
+          curl -sf --retry 5 --retry-delay 5 https://api.nirovaai.app/health
+          echo ""
+
+      - name: Rollback summary
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          echo "## ⏪ NirovaAI Rollback Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Field | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|-------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Restored Image | \`${{ env.IMAGE_NAME }}:${IMAGE_TAG}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Triggered by | ${{ github.actor }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Time | $(date -u +%Y-%m-%dT%H:%M:%SZ) |" >> $GITHUB_STEP_SUMMARY

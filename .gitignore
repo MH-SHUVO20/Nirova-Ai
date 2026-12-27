@@ -4,6 +4,14 @@
 .env.local
 **/.env
 **/.env.*
+!.env.example
+
+# Keys & Credentials — NEVER commit private keys or service accounts
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*.json
 
 # Python
 __pycache__/

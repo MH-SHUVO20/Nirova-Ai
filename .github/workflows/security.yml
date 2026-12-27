@@ -1,11 +1,13 @@
 # ─────────────────────────────────────────────────────────────
 # NirovaAI — Security Scan Pipeline
-# Runs weekly + on every push to main
+# Runs weekly + on every push/PR to main
 # ─────────────────────────────────────────────────────────────
 name: Security Scan
 
 on:
   push:
+    branches: [main]
+  pull_request:
     branches: [main]
   schedule:
     - cron: "0 6 * * 1"  # Every Monday at 6 AM UTC
@@ -57,17 +59,18 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build backend for scanning
+      - name: Build production image for scanning
         uses: docker/build-push-action@v6
         with:
-          context: ./backend
-          file: ./backend/Dockerfile
+          context: .
+          file: ./Dockerfile
           push: false
           load: true
           tags: nirovaai/backend:scan
 
-      - name: Scan backend image with Trivy
-        uses: aquasecurity/trivy-action@master
+      - name: Scan production image with Trivy
+        # Pinned to immutable commit SHA for v0.36.0 (supply-chain hardening)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: nirovaai/backend:scan
           format: "table"
@@ -89,4 +92,3 @@ jobs:
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        continue-on-error: true

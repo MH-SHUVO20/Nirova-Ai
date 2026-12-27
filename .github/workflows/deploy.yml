@@ -1,24 +1,28 @@
 # ─────────────────────────────────────────────────────────────
 # NirovaAI — CD Pipeline (Build, Push to Docker Hub, Deploy)
 # Builds the combined frontend+backend image and pushes to
-# Docker Hub as: mhshuvo20/nirova-backend:latest
+# Docker Hub as: mhshuvo20/nirova-backend:<sha> and :latest
 # ─────────────────────────────────────────────────────────────
 #
 # Required GitHub Secrets:
-#   DOCKERHUB_TOKEN      — Docker Hub access token
-#   VITE_API_URL         — (Optional) Production API URL
-#   DEPLOY_WEBHOOK_URL   — (Optional) Webhook to trigger deployment
+#   DOCKERHUB_TOKEN — Docker Hub access token
+#   EC2_HOST        — Public IP or hostname of the EC2 instance
+#   EC2_USER        — (Optional) SSH user on EC2 (defaults to ubuntu)
+#   EC2_SSH_KEY     — SSH private key (.pem) for EC2 deploy access
+#   VITE_API_URL    — (Optional) Production API URL build arg
 # ─────────────────────────────────────────────────────────────
 name: NirovaAI Deploy
 
 on:
-  push:
+  workflow_run:
+    workflows: ["NirovaAI CI"]
+    types: [completed]
     branches: [main]
   workflow_dispatch:
 
 concurrency:
-  group: deploy-${{ github.ref }}
-  cancel-in-progress: true
+  group: deploy-production
+  cancel-in-progress: false
 
 env:
   DOCKERHUB_USERNAME: mhshuvo20
@@ -30,13 +34,40 @@ jobs:
   build-and-push:
     name: Build & Push to Docker Hub
     runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.conclusion == 'success')
 
     outputs:
       digest: ${{ steps.build.outputs.digest }}
+      sha: ${{ steps.resolve-sha.outputs.sha }}
 
     steps:
+      - name: Resolve deploy SHA
+        id: resolve-sha
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            TARGET_SHA="$RUN_SHA"
+          else
+            TARGET_SHA="$COMMIT_SHA"
+          fi
+          if ! [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "❌ Invalid deploy SHA: $TARGET_SHA"
+            exit 1
+          fi
+          echo "sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${TARGET_SHA:0:7}" >> "$GITHUB_OUTPUT"
+
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.resolve-sha.outputs.sha }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -53,8 +84,9 @@ jobs:
         with:
           images: ${{ env.IMAGE_NAME }}
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,prefix=
+            type=raw,value=latest
+            type=raw,value=${{ steps.resolve-sha.outputs.sha }}
+            type=raw,value=${{ steps.resolve-sha.outputs.short_sha }}
             type=raw,value={{date 'YYYYMMDD-HHmmss'}}
 
       - name: Build and push
@@ -88,40 +120,82 @@ jobs:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
           EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          DEPLOY_SHA: ${{ needs.build-and-push.outputs.sha }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
         run: |
           if [ -z "$EC2_HOST" ] || [ -z "$EC2_SSH_KEY" ]; then
-            echo "⚠️ EC2_HOST or EC2_SSH_KEY secret not set — skipping automatic EC2 deploy."
-            exit 0
+            echo "❌ EC2_HOST or EC2_SSH_KEY secret is missing — failing deployment."
+            exit 1
+          fi
+
+          if ! [[ "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "❌ Invalid DEPLOY_SHA: $DEPLOY_SHA"
+            exit 1
           fi
 
           USER_NAME="${EC2_USER:-ubuntu}"
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
+          trap 'rm -f ~/.ssh/ec2_key.pem' EXIT
           printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2_key.pem
           chmod 600 ~/.ssh/ec2_key.pem
           ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null
 
-          ssh -i ~/.ssh/ec2_key.pem -o StrictHostKeyChecking=yes "${USER_NAME}@${EC2_HOST}" "bash -se" <<'EOF'
-            set -e
-            sudo docker pull mhshuvo20/nirova-backend:latest
+          ssh -i ~/.ssh/ec2_key.pem -o StrictHostKeyChecking=yes "${USER_NAME}@${EC2_HOST}" \
+            bash -s -- "$IMAGE_NAME" "$DEPLOY_SHA" <<'EOF'
+            set -euo pipefail
+            IMAGE_NAME="$1"
+            DEPLOY_SHA="$2"
+            NEW_IMAGE="${IMAGE_NAME}:${DEPLOY_SHA}"
+
+            echo "Pulling immutable image ${NEW_IMAGE}..."
+            sudo docker pull "${NEW_IMAGE}"
+            NEW_ID="$(sudo docker image inspect -f '{{.Id}}' "${NEW_IMAGE}")"
+
+            # Preserve the currently running image as :previous for rollback.yml
+            if sudo docker container inspect nirovaai-backend >/dev/null 2>&1; then
+              CUR_ID="$(sudo docker container inspect -f '{{.Image}}' nirovaai-backend || true)"
+              if [ -n "$CUR_ID" ] && [ "$CUR_ID" != "$NEW_ID" ]; then
+                sudo docker tag "$CUR_ID" "${IMAGE_NAME}:previous"
+                echo "Tagged previous image ${CUR_ID} as ${IMAGE_NAME}:previous"
+              fi
+            fi
+
             sudo docker rm -f nirovaai-backend || true
             sudo docker run -d --name nirovaai-backend --restart unless-stopped \
               -p 127.0.0.1:8000:8000 \
               --env-file ~/nirova/.env \
-              mhshuvo20/nirova-backend:latest \
+              "${NEW_IMAGE}" \
               uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+
+            echo "Waiting for /ready (up to 60s)..."
+            READY=0
+            for i in $(seq 1 12); do
+              if curl -sf http://127.0.0.1:8000/ready >/dev/null 2>&1; then
+                echo "✅ /ready returned 200 on attempt ${i}/12"
+                curl -sf http://127.0.0.1:8000/ready
+                echo ""
+                READY=1
+                break
+              fi
+              echo "Attempt ${i}/12 not ready yet — retrying in 5s..."
+              sleep 5
+            done
+
+            if [ "$READY" -ne 1 ]; then
+              echo "❌ Backend failed /ready check after 60s. Recent logs:"
+              sudo docker logs --tail 60 nirovaai-backend || true
+              exit 1
+            fi
+
+            # Prune only dangling layers AFTER healthy startup (preserves :previous tag)
             sudo docker image prune -f
-            sleep 10
-            curl -sf http://127.0.0.1:8000/health
-            echo ""
           EOF
 
-          rm -f ~/.ssh/ec2_key.pem
-
-      # ── Verify public HTTPS health ──────────────────────────
-      - name: Verify live API health
+      # ── Verify public HTTPS readiness ───────────────────────
+      - name: Verify live API readiness
         run: |
-          curl -sf --retry 5 --retry-delay 5 https://api.nirovaai.app/health
+          curl -sf --retry 5 --retry-delay 5 https://api.nirovaai.app/ready
           echo ""
 
       # ── Deployment Summary ──────────────────────────────────
@@ -131,8 +205,8 @@ jobs:
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| Field | Value |" >> $GITHUB_STEP_SUMMARY
           echo "|-------|-------|" >> $GITHUB_STEP_SUMMARY
-          echo "| Image | \`${{ env.IMAGE_NAME }}:latest\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Image | \`${{ env.IMAGE_NAME }}:${{ needs.build-and-push.outputs.sha }}\` |" >> $GITHUB_STEP_SUMMARY
           echo "| Digest | \`${{ needs.build-and-push.outputs.digest }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Commit | \`${{ github.sha }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Commit | \`${{ needs.build-and-push.outputs.sha }}\` |" >> $GITHUB_STEP_SUMMARY
           echo "| Triggered by | ${{ github.actor }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Time | $(date -u +%Y-%m-%dT%H:%M:%SZ) |" >> $GITHUB_STEP_SUMMARY

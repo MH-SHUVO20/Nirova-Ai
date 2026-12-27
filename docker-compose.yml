@@ -20,13 +20,14 @@ services:
       dockerfile: Dockerfile
     container_name: nirovaai_backend
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     env_file:
       - .env
     environment:
-      # Override DB/cache URIs to use Docker internal network
-      MONGODB_URI: mongodb://${MONGO_INITDB_ROOT_USERNAME:-nirovaai}:${MONGO_INITDB_ROOT_PASSWORD:-change_me_in_env}@mongo:27017/nirovaai?authSource=admin
-      REDIS_URL: redis://:${REDIS_PASSWORD:-change_me_in_env}@redis:6379
+      # Override DB/cache URIs to use Docker internal network.
+      # Set MONGO_INITDB_ROOT_PASSWORD and REDIS_PASSWORD in .env (no insecure defaults).
+      MONGODB_URI: mongodb://${MONGO_INITDB_ROOT_USERNAME:-nirovaai}:${MONGO_INITDB_ROOT_PASSWORD:?Set MONGO_INITDB_ROOT_PASSWORD in .env}@mongo:27017/nirovaai?authSource=admin
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379
     volumes:
       - ./backend/app:/app/app
       - ./backend/app/models:/app/models
@@ -37,7 +38,7 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5).read()"]
@@ -84,7 +85,7 @@ services:
       - "127.0.0.1:27017:27017"
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:-nirovaai}
-      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:-change_me_in_env}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:?Set MONGO_INITDB_ROOT_PASSWORD in .env}
     volumes:
       - mongo_data:/data/db
     networks:
@@ -107,12 +108,12 @@ services:
     container_name: nirovaai_redis
     ports:
       - "127.0.0.1:6379:6379"
-    command: redis-server --requirepass ${REDIS_PASSWORD:-change_me_in_env} --maxmemory 256mb --maxmemory-policy allkeys-lru
+    command: redis-server --requirepass ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env} --maxmemory 256mb --maxmemory-policy allkeys-lru
     networks:
       - nirovaai_net
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-change_me_in_env}", "ping"]
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}", "ping"]
       interval: 30s
       timeout: 10s
       retries: 5

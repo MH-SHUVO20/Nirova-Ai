@@ -254,7 +254,7 @@ export default function GlobalChatWidget() {
   const [transientContext, setTransientContext] = useState('')
 
   const agent = useMemo(() => getAgentConfig(location.pathname), [location.pathname])
-  const hideOnFullChatPage = location.pathname === '/app/chat'
+  const hideOnFullChatPage = location.pathname === '/app/chat' || location.pathname.startsWith('/admin')
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })

@@ -15,6 +15,7 @@ import SkinPage from './pages/SkinPage'
 import LabReportPage from './pages/LabReportPage'
 import PrescriptionPage from './pages/PrescriptionPage'
 import TimelinePage from './pages/TimelinePage'
+import AdminLoginPage from './pages/AdminLoginPage'
 import AdminLogsPage from './pages/AdminLogsPage'
 
 // Protect routes - redirect to login if not authenticated
@@ -47,6 +48,10 @@ export default function App() {
         <Route path="/reset-password" element={<ResetPasswordPage />} />
         <Route path="/register" element={<RegisterPage />} />
 
+        {/* Dedicated Admin Console (separate from patient auth) */}
+        <Route path="/admin/login" element={<AdminLoginPage />} />
+        <Route path="/admin" element={<AdminLogsPage />} />
+
         {/* Protected routes - inside the dashboard layout */}
         <Route
           path="/app"
@@ -64,7 +69,6 @@ export default function App() {
           <Route path="lab-report" element={<LabReportPage />} />
           <Route path="prescription" element={<PrescriptionPage />} />
           <Route path="timeline" element={<TimelinePage />} />
-          <Route path="admin" element={<AdminLogsPage />} />
         </Route>
 
         {/* Catch-all */}

@@ -7,7 +7,7 @@ import toast from 'react-hot-toast'
 const API_ORIGIN = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '')
 const BASE_URL = API_ORIGIN ? `${API_ORIGIN}/api` : '/api'
 const isAuthEndpoint = (url = '') => {
-  return typeof url === 'string' && url.startsWith('/auth/')
+  return typeof url === 'string' && (url.startsWith('/auth/') || url.startsWith('/admin/'))
 }
 
 const api = axios.create({
@@ -168,6 +168,9 @@ export const createChatSocket = () => {
 }
 
 export const adminAPI = {
+  login: (data) => api.post('/admin/login', data),
+  logout: () => api.post('/admin/logout'),
+  me: () => api.get('/admin/me'),
   overview: () => api.get('/admin/overview'),
   llmLogs: ({ provider = 'all', status = 'all', limit = 100 } = {}) =>
     api.get(`/admin/llm-logs?provider=${encodeURIComponent(provider)}&status=${encodeURIComponent(status)}&limit=${limit}`),

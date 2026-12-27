@@ -1,16 +1,23 @@
 """
-NirovaAI — Admin Diagnostics & LLM Logs API
-===========================================
-Strictly restricted to emails listed in ADMIN_EMAILS env var.
-Fails closed (403) when ADMIN_EMAILS is empty.
+NirovaAI — Dedicated Admin Panel API
+====================================
+Isolated from patient authentication:
+- Uses dedicated ADMIN_EMAIL / ADMIN_PASSWORD from environment (fails closed if unset)
+- Issues a separate HttpOnly cookie (admin_token) with audience 'nirovaai-admin'
+- Rate-limited login with constant-time credential verification
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import hmac
 import logging
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse
+from jose import JWTError, jwt
+from pydantic import BaseModel, EmailStr
 
 from app.ai.llm_router import (
     get_llm_status,
@@ -18,25 +25,95 @@ from app.ai.llm_router import (
     probe_providers,
     reset_provider_cooldowns,
 )
-from app.core.auth import get_current_user
+from app.core import redis_client as redis_mod
 from app.core.config import settings
 from app.core.database import chat_sessions, llm_logs, users
-from app.core import redis_client as redis_mod
+from app.core.redis_client import blacklist_token, is_rate_limited, is_token_blacklisted
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/admin", tags=["Admin"])
+ADMIN_JWT_AUDIENCE = "nirovaai-admin"
+RATE_LIMIT_WINDOW_SECONDS = 3600
 
 
-def require_admin(current_user: dict = Depends(get_current_user)) -> dict:
-    """Allow only authenticated accounts listed in ADMIN_EMAILS."""
-    admins = settings.admin_emails_list
-    email = str(current_user.get("email", "")).strip().lower()
-    if not admins or email not in admins:
+class AdminLoginRequest(BaseModel):
+    email: EmailStr
+    password: str
+
+
+def _client_ip(request: Request) -> str:
+    forwarded_for = request.headers.get("x-forwarded-for")
+    if forwarded_for:
+        return forwarded_for.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _cookie_secure_flag(request: Request) -> bool:
+    if settings.COOKIE_SECURE:
+        return True
+    if settings.DEBUG:
+        return False
+    forwarded_proto = (request.headers.get("x-forwarded-proto") or "").lower().strip()
+    if forwarded_proto:
+        return forwarded_proto == "https"
+    return request.url.scheme == "https"
+
+
+def _create_admin_token(email: str) -> str:
+    expire = datetime.now(timezone.utc) + timedelta(minutes=settings.ADMIN_TOKEN_EXPIRE_MINUTES)
+    payload = {
+        "sub": email,
+        "role": "admin",
+        "aud": ADMIN_JWT_AUDIENCE,
+        "exp": expire,
+        "jti": str(uuid.uuid4()),
+    }
+    return jwt.encode(payload, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+
+
+def _decode_admin_token(token: str) -> dict:
+    try:
+        payload = jwt.decode(
+            token,
+            settings.SECRET_KEY,
+            algorithms=[settings.ALGORITHM],
+            audience=ADMIN_JWT_AUDIENCE,
+        )
+    except JWTError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Admin session invalid or expired.",
+        )
+    if payload.get("role") != "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin access required.",
         )
-    return current_user
+    return payload
+
+
+async def require_admin(request: Request) -> dict:
+    """Require a valid dedicated admin_token cookie (separate from user accounts)."""
+    token = request.cookies.get(settings.ADMIN_COOKIE_NAME)
+    if not token:
+        auth_header = request.headers.get("Authorization")
+        if auth_header and auth_header.startswith("Bearer "):
+            token = auth_header.split(" ", 1)[1].strip()
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Admin authentication required.",
+        )
+
+    payload = _decode_admin_token(token)
+    token_jti = payload.get("jti")
+    if token_jti and await is_token_blacklisted(token_jti):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Admin session has been revoked. Please sign in again.",
+        )
+
+    return {"email": payload.get("sub"), "role": "admin", "jti": token_jti}
 
 
 def _iso(value) -> str | None:
@@ -47,6 +124,81 @@ def _iso(value) -> str | None:
             value = value.replace(tzinfo=timezone.utc)
         return value.isoformat()
     return str(value)
+
+
+@router.post("/login")
+async def admin_login(data: AdminLoginRequest, request: Request):
+    """Sign in to the dedicated Admin Panel using ADMIN_EMAIL / ADMIN_PASSWORD."""
+    ip_key = _client_ip(request)
+    if await is_rate_limited(
+        f"rl:admin:login:{ip_key}",
+        settings.ADMIN_LOGIN_LIMIT_PER_HOUR,
+        RATE_LIMIT_WINDOW_SECONDS,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many admin login attempts. Please try again later.",
+        )
+
+    configured_email = (settings.ADMIN_EMAIL or "").strip().lower()
+    configured_password = settings.ADMIN_PASSWORD or ""
+    if not configured_email or not configured_password:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Admin panel is not configured. Set ADMIN_EMAIL and ADMIN_PASSWORD in the backend environment.",
+        )
+
+    supplied_email = data.email.strip().lower()
+    email_ok = hmac.compare_digest(supplied_email, configured_email)
+    password_ok = hmac.compare_digest(data.password, configured_password)
+    if not (email_ok and password_ok):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid admin email or password.",
+        )
+
+    token = _create_admin_token(configured_email)
+    response = JSONResponse({"email": configured_email, "role": "admin", "message": "Signed in"})
+    response.set_cookie(
+        key=settings.ADMIN_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        secure=_cookie_secure_flag(request),
+        samesite=settings.COOKIE_SAMESITE,
+        path="/",
+        max_age=settings.ADMIN_TOKEN_EXPIRE_MINUTES * 60,
+    )
+    return response
+
+
+@router.post("/logout")
+async def admin_logout(request: Request):
+    """Sign out of the Admin Panel and revoke the admin cookie."""
+    token = request.cookies.get(settings.ADMIN_COOKIE_NAME)
+    if token:
+        try:
+            payload = _decode_admin_token(token)
+            jti = payload.get("jti")
+            if jti:
+                await blacklist_token(jti, int(settings.ADMIN_TOKEN_EXPIRE_MINUTES * 60))
+        except Exception:
+            pass
+
+    response = JSONResponse({"message": "Admin signed out"})
+    response.delete_cookie(
+        key=settings.ADMIN_COOKIE_NAME,
+        httponly=True,
+        secure=_cookie_secure_flag(request),
+        samesite=settings.COOKIE_SAMESITE,
+        path="/",
+    )
+    return response
+
+
+@router.get("/me")
+async def admin_me(admin: dict = Depends(require_admin)):
+    """Verify current dedicated admin session."""
+    return {"email": admin["email"], "role": "admin"}
 
 
 @router.get("/overview")
@@ -177,15 +329,9 @@ async def admin_chat_logs(
 
     sessions: list[dict] = []
     try:
-        cursor = (
-            chat_sessions()
-            .find(query)
-            .sort("updated_at", -1)
-            .limit(limit)
-        )
+        cursor = chat_sessions().find(query).sort("updated_at", -1).limit(limit)
         raw_docs = [doc async for doc in cursor]
 
-        # Build quick user_id -> email lookup
         user_emails: dict[str, str] = {}
         try:
             async for u in users().find({}, {"email": 1}):
